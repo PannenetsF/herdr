@@ -288,6 +288,9 @@ pub fn plan(source: &str, agent: &str, session_ref: &AgentSessionRef) -> Option<
         ("herdr:grok", "grok", AgentSessionRefKind::Id) => {
             vec!["grok".into(), "--resume".into(), session_ref.value.clone()]
         }
+        ("herdr:traex", "traex", AgentSessionRefKind::Id) => {
+            vec!["traex".into(), "--resume".into(), session_ref.value.clone()]
+        }
         ("herdr:letta", "letta", AgentSessionRefKind::Id) => {
             if let Some(agent_id) = session_ref.value.strip_prefix("default:") {
                 if agent_id.is_empty() {
@@ -346,6 +349,7 @@ pub(crate) fn is_official_agent_source(source: &str, agent: &str) -> bool {
             | ("herdr:antigravity_cli", "agy")
             | ("herdr:grok", "grok")
             | ("herdr:letta", "letta")
+            | ("herdr:traex", "traex")
     )
 }
 
@@ -658,6 +662,16 @@ mod tests {
             &AgentSessionRef::id("default:").unwrap()
         )
         .is_none());
+        assert_eq!(
+            plan(
+                "herdr:traex",
+                "traex",
+                &AgentSessionRef::id("traex-session").unwrap()
+            )
+            .unwrap()
+            .argv,
+            vec!["traex", "--resume", "traex-session"]
+        );
     }
 
     #[test]
@@ -795,6 +809,12 @@ mod tests {
                 .unwrap();
         assert_eq!(session_ref.kind, AgentSessionRefKind::Id);
         assert_eq!(session_ref.value, "agy-id");
+
+        let session_ref =
+            session_ref_from_report("herdr:traex", "traex", Some("traex-id".into()), None).unwrap();
+        assert_eq!(session_ref.kind, AgentSessionRefKind::Id);
+        assert_eq!(session_ref.value, "traex-id");
+        assert!(session_ref_from_report("herdr:traex", "traex", None, None).is_none());
     }
 
     #[test]

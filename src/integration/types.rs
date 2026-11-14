@@ -83,6 +83,26 @@ pub(crate) struct LettaInstallPaths {
 }
 
 #[derive(Debug)]
+pub(crate) struct TraexInstallPaths {
+    pub hook_path: PathBuf,
+    pub hooks_config_path: PathBuf,
+}
+
+#[derive(Debug)]
+pub(crate) struct TraexUninstallResult {
+    pub hook_path: PathBuf,
+    pub hooks_config_path: PathBuf,
+    pub removed_hook_file: bool,
+    /// True when a same-name script existed but lacked the Herdr ownership
+    /// marker, so uninstall left it untouched.
+    pub retained_unowned_hook_file: bool,
+    /// True when `hooks.json` existed but was unparseable or schema-invalid;
+    /// it was left byte-identical and no hook entry could be removed.
+    pub retained_malformed_hooks_config: bool,
+    pub updated_hooks: bool,
+}
+
+#[derive(Debug)]
 pub(crate) struct CursorInstallPaths {
     pub hook_path: PathBuf,
     pub hooks_path: PathBuf,

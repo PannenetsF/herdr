@@ -5,10 +5,11 @@ use super::targets::{
     install_antigravity_cli, install_claude, install_codex, install_copilot, install_cursor,
     install_devin, install_droid, install_grok, install_hermes, install_kilo, install_kimi,
     install_letta, install_mastracode, install_omp, install_opencode, install_pi, install_qodercli,
-    install_qwen, uninstall_antigravity_cli, uninstall_claude, uninstall_codex, uninstall_copilot,
-    uninstall_cursor, uninstall_devin, uninstall_droid, uninstall_grok, uninstall_hermes,
-    uninstall_kilo, uninstall_kimi, uninstall_letta, uninstall_mastracode, uninstall_omp,
-    uninstall_opencode, uninstall_pi, uninstall_qodercli, uninstall_qwen,
+    install_qwen, install_traex, uninstall_antigravity_cli, uninstall_claude, uninstall_codex,
+    uninstall_copilot, uninstall_cursor, uninstall_devin, uninstall_droid, uninstall_grok,
+    uninstall_hermes, uninstall_kilo, uninstall_kimi, uninstall_letta, uninstall_mastracode,
+    uninstall_omp, uninstall_opencode, uninstall_pi, uninstall_qodercli, uninstall_qwen,
+    uninstall_traex,
 };
 use super::version::{agent_version_requirement, enforce_agent_version};
 use super::{KIMI_MIN_VERSION, PI_EXTENSION_INSTALL_NAME};
@@ -72,6 +73,70 @@ pub(crate) fn uninstall_experimental_letta() -> io::Result<Vec<String>> {
     });
     let outcome = if result.is_ok() { "ok" } else { "error" };
     crate::logging::integration_action("uninstall", "letta", outcome);
+    result
+}
+
+/// Experimental TRAE CLI (`traex`/`traecli`) install that bypasses the frozen
+/// client endpoint `IntegrationTarget` enum. Fold into the agent registry when
+/// it lands.
+pub(crate) fn install_experimental_traex() -> io::Result<Vec<String>> {
+    let result = install_traex().map(|installed| {
+        vec![
+            format!(
+                "installed traex integration hook to {}",
+                installed.hook_path.display()
+            ),
+            format!(
+                "ensured trae cli hooks at {}",
+                installed.hooks_config_path.display()
+            ),
+        ]
+    });
+    let outcome = if result.is_ok() { "ok" } else { "error" };
+    crate::logging::integration_action("install", "traex", outcome);
+    result
+}
+
+/// Experimental TRAE CLI uninstall counterpart.
+pub(crate) fn uninstall_experimental_traex() -> io::Result<Vec<String>> {
+    let result = uninstall_traex().map(|result| {
+        let mut messages = Vec::new();
+        if result.removed_hook_file {
+            messages.push(format!(
+                "removed traex hook at {}",
+                result.hook_path.display()
+            ));
+        } else if result.retained_unowned_hook_file {
+            messages.push(format!(
+                "left unmanaged script in place at {}",
+                result.hook_path.display()
+            ));
+        } else {
+            messages.push(format!(
+                "no traex hook found at {}",
+                result.hook_path.display()
+            ));
+        }
+        if result.updated_hooks {
+            messages.push(format!(
+                "removed herdr traex hook entry from {}",
+                result.hooks_config_path.display()
+            ));
+        } else if result.retained_malformed_hooks_config {
+            messages.push(format!(
+                "left malformed hook config in place at {} (it could not be parsed or validated, so no entry was removed)",
+                result.hooks_config_path.display()
+            ));
+        } else {
+            messages.push(format!(
+                "no herdr traex hook entry found in {}",
+                result.hooks_config_path.display()
+            ));
+        }
+        messages
+    });
+    let outcome = if result.is_ok() { "ok" } else { "error" };
+    crate::logging::integration_action("uninstall", "traex", outcome);
     result
 }
 

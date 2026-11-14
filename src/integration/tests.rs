@@ -1225,6 +1225,10 @@ fn windows_hooks_decode_stdin_as_utf8() {
             include_str!("assets/qodercli/herdr-agent-state.ps1"),
         ),
         ("qwen", include_str!("assets/qwen/herdr-agent-session.ps1")),
+        (
+            "traex",
+            include_str!("assets/traex/herdr-agent-session.ps1"),
+        ),
     ] {
         assert!(
             !asset.contains("[Console]::In.ReadToEnd()"),
@@ -5325,5 +5329,673 @@ fn grok_dir_honors_grok_home_after_config_dir_seam() {
 
     std::env::remove_var(GROK_HOME_ENV_VAR);
     clear_integration_path_env();
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn install_and_uninstall_traex_preserve_unrelated_hooks() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let trae_home = base.join("trae-home");
+    fs::create_dir_all(&trae_home).unwrap();
+    let hooks_config_path = trae_home.join("hooks.json");
+    fs::write(
+        &hooks_config_path,
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo user"}]}],"Stop":[{"hooks":[{"type":"command","command":"echo stop"}]}]}}"#,
+    )
+    .unwrap();
+    let _env = TraexEnvGuard::set(&trae_home);
+
+    let installed = install_traex().unwrap();
+    assert_eq!(
+        installed.hook_path,
+        trae_home.join("hooks").join(TRAEX_HOOK_INSTALL_NAME)
+    );
+    assert_eq!(installed.hooks_config_path, hooks_config_path);
+    let first_install = fs::read_to_string(&hooks_config_path).unwrap();
+    let parsed: Value = serde_json::from_str(&first_install).unwrap();
+    let entries = parsed["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["hooks"][0]["command"], "echo user");
+    assert!(entries[1].get("matcher").is_none());
+    assert_eq!(entries[1]["hooks"][0]["type"], "command");
+    assert_eq!(entries[1]["hooks"][0]["timeout"], TRAEX_HOOK_TIMEOUT_MS);
+    assert!(entries[1]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .ends_with("session"));
+    // Unrelated events stay untouched.
+    assert_eq!(
+        parsed["hooks"]["Stop"][0]["hooks"][0]["command"],
+        "echo stop"
+    );
+
+    // Reinstall is idempotent.
+    install_traex().unwrap();
+    assert_eq!(
+        fs::read_to_string(&hooks_config_path).unwrap(),
+        first_install
+    );
+
+    let result = uninstall_traex().unwrap();
+    assert!(result.removed_hook_file);
+    assert!(result.updated_hooks);
+    assert!(!installed.hook_path.exists());
+    let parsed: Value =
+        serde_json::from_str(&fs::read_to_string(&hooks_config_path).unwrap()).unwrap();
+    let remaining = parsed["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["hooks"][0]["command"], "echo user");
+    assert_eq!(
+        parsed["hooks"]["Stop"][0]["hooks"][0]["command"],
+        "echo stop"
+    );
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn traex_session_hook_is_silent_and_reports_session_id() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let trae_home = base.join("trae-home");
+    fs::create_dir_all(&trae_home).unwrap();
+    let _env = TraexEnvGuard::set(&trae_home);
+    let installed = install_traex().unwrap();
+
+    let capture = base.join("args.txt");
+    let fake_herdr = base.join("herdr");
+    fs::write(
+        &fake_herdr,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n",
+            capture.display()
+        ),
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&fake_herdr).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&fake_herdr, permissions).unwrap();
+
+    let mut child = Command::new("sh")
+        .arg(&installed.hook_path)
+        .arg("session")
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p2")
+        .env("HERDR_SOCKET_PATH", "/tmp/herdr.sock")
+        .env("HERDR_BIN_PATH", &fake_herdr)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"hook_event_name":"SessionStart","session_id":"trae-session-1","transcript_path":"/tmp/trae.jsonl"}"#,
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+    let args = fs::read_to_string(capture).unwrap();
+    assert!(args.contains("report-agent-session w1:p2"));
+    assert!(args.contains("--source herdr:traex --agent traex"));
+    assert!(args.contains("--agent-session-id trae-session-1"));
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn install_traex_errors_when_home_missing() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let missing = base.join("missing-trae-home");
+    let _env = TraexEnvGuard::set(&missing);
+
+    let err = install_traex().unwrap_err().to_string();
+    assert!(err.contains("trae cli home directory not found"));
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn install_traex_does_not_publish_hook_when_hooks_file_is_invalid() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let trae_home = base.join("trae-home");
+    fs::create_dir_all(&trae_home).unwrap();
+    fs::write(trae_home.join("hooks.json"), "not json").unwrap();
+    let _env = TraexEnvGuard::set(&trae_home);
+
+    assert!(install_traex().is_err());
+    assert!(!trae_home
+        .join("hooks")
+        .join(TRAEX_HOOK_INSTALL_NAME)
+        .exists());
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn traex_dir_honors_trae_home_and_legacy_traecli_home() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let trae_home = base.join("trae-home");
+    let legacy_home = base.join("legacy-home");
+    fs::create_dir_all(&trae_home).unwrap();
+    fs::create_dir_all(&legacy_home).unwrap();
+    let _env = TraexEnvGuard::set(&trae_home);
+    assert_eq!(traex_dir().unwrap(), trae_home);
+
+    std::env::remove_var(TRAE_HOME_ENV_VAR);
+    std::env::set_var(TRAECLI_HOME_ENV_VAR, &legacy_home);
+    assert_eq!(traex_dir().unwrap(), legacy_home);
+
+    // TRAE_HOME wins over the legacy variable when both are set.
+    std::env::set_var(TRAE_HOME_ENV_VAR, &trae_home);
+    assert_eq!(traex_dir().unwrap(), trae_home);
+
+    let _ = fs::remove_dir_all(base);
+}
+
+/// Panic-safe TRAE home override following the `ConfigPathEnvGuard` pattern:
+/// both variables are restored on drop, so a failing assertion cannot leak a
+/// temp-dir override into another test in the same process.
+struct TraexEnvGuard {
+    trae_home: Option<std::ffi::OsString>,
+    traecli_home: Option<std::ffi::OsString>,
+}
+
+impl TraexEnvGuard {
+    fn set(home: &Path) -> Self {
+        let guard = Self {
+            trae_home: std::env::var_os(TRAE_HOME_ENV_VAR),
+            traecli_home: std::env::var_os(TRAECLI_HOME_ENV_VAR),
+        };
+        std::env::remove_var(TRAECLI_HOME_ENV_VAR);
+        std::env::set_var(TRAE_HOME_ENV_VAR, home);
+        guard
+    }
+}
+
+impl Drop for TraexEnvGuard {
+    fn drop(&mut self) {
+        match &self.trae_home {
+            Some(value) => std::env::set_var(TRAE_HOME_ENV_VAR, value),
+            None => std::env::remove_var(TRAE_HOME_ENV_VAR),
+        }
+        match &self.traecli_home {
+            Some(value) => std::env::set_var(TRAECLI_HOME_ENV_VAR, value),
+            None => std::env::remove_var(TRAECLI_HOME_ENV_VAR),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn traex_install_refuses_asset_symlink_and_keeps_target_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let trae_home = base.join("trae-home");
+    let hooks_dir = trae_home.join("hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let outside = base.join("outside-script.sh");
+    fs::write(&outside, "KEEP ME\n").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = hooks_dir.join(TRAEX_HOOK_INSTALL_NAME);
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let _env = TraexEnvGuard::set(&trae_home);
+
+    let err = install_traex().unwrap_err().to_string();
+    assert!(err.contains("symbolic link"), "unexpected error: {err}");
+    // The symlink target keeps its content and mode, and the link itself is
+    // neither followed nor replaced.
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "KEEP ME\n");
+    assert_eq!(
+        fs::symlink_metadata(&outside).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // Uninstall must also leave a same-name symlink alone.
+    let result = uninstall_traex().unwrap();
+    assert!(result.retained_unowned_hook_file);
+    assert!(!result.removed_hook_file);
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn traex_install_refuses_symlinked_hooks_dir_escaping_home() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let trae_home = base.join("trae-home");
+    fs::create_dir_all(&trae_home).unwrap();
+    let escaped_hooks = base.join("escaped-hooks");
+    fs::create_dir_all(&escaped_hooks).unwrap();
+    std::os::unix::fs::symlink(&escaped_hooks, trae_home.join("hooks")).unwrap();
+    let _env = TraexEnvGuard::set(&trae_home);
+
+    let err = install_traex().unwrap_err().to_string();
+    assert!(err.contains("symbolic link"), "unexpected error: {err}");
+    assert!(escaped_hooks.read_dir().unwrap().next().is_none());
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn traex_install_refuses_hardlinked_asset() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let trae_home = base.join("trae-home");
+    let hooks_dir = trae_home.join("hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let asset = hooks_dir.join(TRAEX_HOOK_INSTALL_NAME);
+    let twin = base.join("twin.sh");
+    fs::write(&twin, "shared inode\n").unwrap();
+    std::fs::hard_link(&twin, &asset).unwrap();
+    let _env = TraexEnvGuard::set(&trae_home);
+
+    let err = install_traex().unwrap_err().to_string();
+    assert!(err.contains("hard-link"), "unexpected error: {err}");
+    assert_eq!(fs::read_to_string(&twin).unwrap(), "shared inode\n");
+    assert_eq!(fs::read_to_string(&asset).unwrap(), "shared inode\n");
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn traex_install_publishes_managed_hook_and_reinstalls_idempotently() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let trae_home = base.join("trae-home");
+    fs::create_dir_all(&trae_home).unwrap();
+    let _env = TraexEnvGuard::set(&trae_home);
+
+    let installed = install_traex().unwrap();
+    assert!(installed.hook_path.is_absolute());
+    let content = fs::read_to_string(&installed.hook_path).unwrap();
+    assert!(content.contains(TRAEX_HOOK_OWNERSHIP_MARKER));
+    let first = fs::read_to_string(&installed.hooks_config_path).unwrap();
+    install_traex().unwrap();
+    assert_eq!(
+        fs::read_to_string(&installed.hooks_config_path).unwrap(),
+        first
+    );
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn traex_schema_invalid_hooks_leave_no_orphan_and_status_not_current() {
+    let _lock = integration_env_lock();
+    for malformed in [
+        "[]",
+        r#"{"hooks":[]}"#,
+        r#"{"hooks":{"SessionStart":{}}}"#,
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command"}]}]}}"#,
+    ] {
+        let base = unique_base();
+        let trae_home = base.join("trae-home");
+        fs::create_dir_all(&trae_home).unwrap();
+        fs::write(trae_home.join("hooks.json"), malformed).unwrap();
+        let _env = TraexEnvGuard::set(&trae_home);
+
+        assert!(
+            install_traex().is_err(),
+            "schema-invalid hooks must fail: {malformed}"
+        );
+        assert!(
+            !trae_home
+                .join("hooks")
+                .join(TRAEX_HOOK_INSTALL_NAME)
+                .exists(),
+            "no orphaned managed script allowed: {malformed}"
+        );
+
+        let status = experimental_traex_integration_status().unwrap();
+        assert_ne!(
+            status.state,
+            IntegrationStatusKind::Current,
+            "half installation must not report current: {malformed}"
+        );
+
+        let _ = fs::remove_dir_all(base);
+    }
+}
+
+#[test]
+fn traex_relative_home_stores_absolute_command_that_runs_from_another_cwd() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let absolute_home = base.join("trae-home");
+    fs::create_dir_all(&absolute_home).unwrap();
+    let cwd = std::env::current_dir().unwrap();
+
+    // Build a relative path from the install-time cwd to the temp home without
+    // canonicalizing, the same way a user typing a relative TRAE_HOME would.
+    fn relative(from: &Path, to: &Path) -> PathBuf {
+        let from: Vec<_> = from.components().collect();
+        let to: Vec<_> = to.components().collect();
+        let mut common = 0;
+        while common < from.len().min(to.len()) && from[common] == to[common] {
+            common += 1;
+        }
+        let mut rel = PathBuf::new();
+        for _ in from[common..].iter() {
+            rel.push("..");
+        }
+        for component in &to[common..] {
+            rel.push(component.as_os_str());
+        }
+        rel
+    }
+    let relative_home = relative(&cwd, &absolute_home);
+    assert!(relative_home.is_relative());
+    let _env = TraexEnvGuard::set(&relative_home);
+
+    let resolved_home = traex_dir().unwrap();
+    assert!(resolved_home.is_absolute());
+    let installed = install_traex().unwrap();
+    let hooks: Value =
+        serde_json::from_str(&fs::read_to_string(&installed.hooks_config_path).unwrap()).unwrap();
+    let command = hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let script_path = command
+        .strip_prefix("bash '")
+        .and_then(|rest| rest.strip_suffix("' session"))
+        .unwrap();
+    assert!(
+        Path::new(script_path).is_absolute(),
+        "stored command must be absolute, got {command}"
+    );
+
+    // The absolute command must resolve from an unrelated working directory.
+    let other_cwd = base.join("elsewhere");
+    fs::create_dir_all(&other_cwd).unwrap();
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&command)
+        .current_dir(&other_cwd)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stored hook command failed from another cwd: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn traex_install_refuses_unowned_same_name_script() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let trae_home = base.join("trae-home");
+    let hooks_dir = trae_home.join("hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let asset = hooks_dir.join(TRAEX_HOOK_INSTALL_NAME);
+    fs::write(&asset, "#!/bin/sh\necho user owned\n").unwrap();
+    let _env = TraexEnvGuard::set(&trae_home);
+
+    let err = install_traex().unwrap_err().to_string();
+    assert!(err.contains("unmanaged script"), "unexpected error: {err}");
+    assert_eq!(
+        fs::read_to_string(&asset).unwrap(),
+        "#!/bin/sh\necho user owned\n"
+    );
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn traex_uninstall_keeps_unowned_same_name_script() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let trae_home = base.join("trae-home");
+    let hooks_dir = trae_home.join("hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let asset = hooks_dir.join(TRAEX_HOOK_INSTALL_NAME);
+    fs::write(&asset, "#!/bin/sh\necho user owned\n").unwrap();
+    let _env = TraexEnvGuard::set(&trae_home);
+
+    let result = uninstall_traex().unwrap();
+    assert!(result.retained_unowned_hook_file);
+    assert!(!result.removed_hook_file);
+    assert!(asset.exists());
+    assert_eq!(
+        fs::read_to_string(&asset).unwrap(),
+        "#!/bin/sh\necho user owned\n"
+    );
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn traex_staging_refuses_precreated_temp_entries_and_retries() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let trae_home = base.join("trae-home");
+    let hooks_dir = trae_home.join("hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    reset_traex_temp_sequence_for_test();
+
+    // Candidate sequence 0 is a symlink to a victim: O_EXCL must refuse it
+    // instead of following and clobbering the victim.
+    let victim = base.join("victim.sh");
+    fs::write(&victim, "KEEP ME\n").unwrap();
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+    let symlink_temp = hooks_dir.join(format!(".herdr-traex-hook-{}-0.tmp", std::process::id()));
+    std::os::unix::fs::symlink(&victim, &symlink_temp).unwrap();
+
+    // Candidate sequence 1 is a pre-existing regular file: it must be skipped
+    // untouched rather than truncated.
+    let regular_temp = hooks_dir.join(format!(".herdr-traex-hook-{}-1.tmp", std::process::id()));
+    fs::write(&regular_temp, "TEMP KEEP\n").unwrap();
+
+    let _env = TraexEnvGuard::set(&trae_home);
+    let installed = install_traex().unwrap();
+
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP ME\n");
+    assert_eq!(
+        fs::symlink_metadata(&victim).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(fs::symlink_metadata(&symlink_temp)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_to_string(&regular_temp).unwrap(), "TEMP KEEP\n");
+    // The published asset is a regular marker-bearing file, and no staging
+    // temp remains in the hooks directory.
+    assert!(fs::symlink_metadata(&installed.hook_path)
+        .unwrap()
+        .file_type()
+        .is_file());
+    assert!(fs::read_to_string(&installed.hook_path)
+        .unwrap()
+        .contains(TRAEX_HOOK_OWNERSHIP_MARKER));
+    // The two pre-created collisions survive untouched (a collision must be
+    // neither used nor removed); no additional staging temp may remain.
+    let mut temp_names: Vec<String> = fs::read_dir(&hooks_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    temp_names.sort();
+    let mut expected_temps = vec![
+        symlink_temp
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        regular_temp
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    expected_temps.sort();
+    assert_eq!(temp_names, expected_temps);
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn traex_staging_failure_removes_the_temp_and_leaves_no_stale_file() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let trae_home = base.join("trae-home");
+    let hooks_dir = trae_home.join("hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    // A directory at the asset name lets staging succeed but makes the final
+    // rename fail (EISDIR), exercising the error-path temp cleanup.
+    fs::create_dir_all(hooks_dir.join(TRAEX_HOOK_INSTALL_NAME)).unwrap();
+    let _env = TraexEnvGuard::set(&trae_home);
+
+    assert!(install_traex().is_err());
+    assert!(fs::read_dir(&hooks_dir).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .contains(".tmp")));
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn traex_status_accepts_equivalent_path_spelling_and_rejects_other_path() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let real_home = base.join("real-home");
+    fs::create_dir_all(&real_home).unwrap();
+    let alias_home = base.join("alias-home");
+    std::os::unix::fs::symlink("real-home", &alias_home).unwrap();
+
+    // Install through the aliased spelling; the stored command carries it.
+    let _env = TraexEnvGuard::set(&alias_home);
+    install_traex().unwrap();
+    assert_eq!(
+        experimental_traex_integration_status().unwrap().state,
+        IntegrationStatusKind::Current
+    );
+
+    // The same directory under its real spelling must stay current.
+    drop(_env);
+    let _env = TraexEnvGuard::set(&real_home);
+    assert_eq!(
+        experimental_traex_integration_status().unwrap().state,
+        IntegrationStatusKind::Current
+    );
+
+    // A genuinely different home whose entry points at another path is not
+    // current even though it carries a version-marked same-name script.
+    let other_home = base.join("other-home");
+    let other_hooks = other_home.join("hooks");
+    fs::create_dir_all(&other_hooks).unwrap();
+    fs::write(
+        other_hooks.join(TRAEX_HOOK_INSTALL_NAME),
+        format!("# {TRAEX_HOOK_OWNERSHIP_MARKER}\n# HERDR_INTEGRATION_VERSION=1\n"),
+    )
+    .unwrap();
+    fs::write(
+        other_home.join("hooks.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"bash '/somewhere/else/herdr-agent-session.sh' session"}]}]}}"#,
+    )
+    .unwrap();
+    drop(_env);
+    let _env = TraexEnvGuard::set(&other_home);
+    assert_ne!(
+        experimental_traex_integration_status().unwrap().state,
+        IntegrationStatusKind::Current
+    );
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn traex_uninstall_tolerates_malformed_hooks_config_and_removes_managed_script() {
+    let _lock = integration_env_lock();
+    for malformed in ["not json", r#"{"hooks":{"SessionStart":{}}}"#] {
+        let base = unique_base();
+        let trae_home = base.join("trae-home");
+        let hooks_dir = trae_home.join("hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let asset = hooks_dir.join(TRAEX_HOOK_INSTALL_NAME);
+        fs::write(
+            &asset,
+            format!("#!/bin/sh\n# {TRAEX_HOOK_OWNERSHIP_MARKER}\necho managed\n"),
+        )
+        .unwrap();
+        let config_path = trae_home.join("hooks.json");
+        fs::write(&config_path, malformed).unwrap();
+        let _env = TraexEnvGuard::set(&trae_home);
+
+        let result = uninstall_traex().unwrap();
+        assert!(
+            result.removed_hook_file,
+            "managed script must be removed: {malformed}"
+        );
+        assert!(!result.updated_hooks);
+        assert!(result.retained_malformed_hooks_config);
+        assert!(!asset.exists());
+        // The malformed config is never rewritten or replaced.
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), malformed);
+
+        let _ = fs::remove_dir_all(base);
+    }
+}
+
+#[test]
+fn traex_uninstall_with_malformed_config_retains_unowned_script() {
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let trae_home = base.join("trae-home");
+    let hooks_dir = trae_home.join("hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let asset = hooks_dir.join(TRAEX_HOOK_INSTALL_NAME);
+    fs::write(&asset, "#!/bin/sh\necho user owned\n").unwrap();
+    let config_path = trae_home.join("hooks.json");
+    fs::write(&config_path, "not json").unwrap();
+    let _env = TraexEnvGuard::set(&trae_home);
+
+    let result = uninstall_traex().unwrap();
+    assert!(result.retained_unowned_hook_file);
+    assert!(!result.removed_hook_file);
+    assert!(result.retained_malformed_hooks_config);
+    assert_eq!(
+        fs::read_to_string(&asset).unwrap(),
+        "#!/bin/sh\necho user owned\n"
+    );
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), "not json");
+
     let _ = fs::remove_dir_all(base);
 }

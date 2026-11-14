@@ -47,6 +47,7 @@ pub struct AgentSoundOverrides {
     pub letta: AgentSoundSetting,
     pub maki: AgentSoundSetting,
     pub muse: AgentSoundSetting,
+    pub traex: AgentSoundSetting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -146,6 +147,7 @@ impl AgentSoundOverrides {
             Some(Agent::Letta) => self.letta,
             Some(Agent::Maki) => self.maki,
             Some(Agent::Muse) => self.muse,
+            Some(Agent::Traex) => self.traex,
             None => AgentSoundSetting::Default,
         }
     }
@@ -188,6 +190,7 @@ impl Default for AgentSoundOverrides {
             letta: AgentSoundSetting::Default,
             maki: AgentSoundSetting::Default,
             muse: AgentSoundSetting::Default,
+            traex: AgentSoundSetting::Default,
         }
     }
 }
@@ -236,6 +239,20 @@ claude = "on"
         assert_eq!(
             overrides.for_agent(Some(Agent::Letta)),
             AgentSoundSetting::On
+        );
+    }
+
+    #[test]
+    fn traex_sound_override_is_used() {
+        let overrides: AgentSoundOverrides = toml::from_str("traex = \"on\"").unwrap();
+        assert_eq!(overrides.traex, AgentSoundSetting::On);
+        assert_eq!(
+            overrides.for_agent(Some(Agent::Traex)),
+            AgentSoundSetting::On
+        );
+        assert_eq!(
+            AgentSoundOverrides::default().for_agent(Some(Agent::Traex)),
+            AgentSoundSetting::Default
         );
     }
 
