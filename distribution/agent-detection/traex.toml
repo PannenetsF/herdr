@@ -1,0 +1,115 @@
+id = "traex"
+version = "2026.11.14.3"
+min_engine_version = 3
+updated_at = "2026-11-14T00:00:00Z"
+# `traecli` is a symlink/alias to the same `traex` executable.
+aliases = ["traecli"]
+
+# TRAE CLI (traex/traecli 0.214.x) is a Codex CLI descendant. Live captures
+# used the PTY harness against the locally installed CLI; the trust dialog,
+# update notice, and idle composer chrome below were observed directly.
+# Approval and interrupt strings come from the CLI's bundled UI strings and
+# still need live confirmation during an authenticated model turn, so they are
+# gated the same way letta/qwen gate theirs: approval requires a binary-proven
+# dialog header together with independent allow and deny choice controls, so a
+# transcript sentence never carries all three gates at once, and the working
+# rule is anchored to a full status row instead of matching an interrupt phrase
+# inside transcript prose.
+
+[[rules]]
+id = "trust_directory"
+state = "blocked"
+priority = 1200
+region = "bottom_non_empty_lines(20)"
+visible_blocker = true
+all = [
+  { contains = ["Do you trust the contents of this directory?"] },
+  { any = [
+    { contains = ["Yes, continue"] },
+    { contains = ["enter continue"] },
+  ] },
+]
+
+[[rules]]
+id = "startup_update_notice"
+state = "blocked"
+priority = 1100
+region = "bottom_non_empty_lines(20)"
+visible_blocker = true
+all = [
+  { contains = ["Update available!"] },
+  { contains = ["traex update"] },
+]
+
+# Bundled CLI UI strings; not yet observed on a live permission dialog. The
+# real dialog renders a permission header plus an allow choice and a
+# deny/cancel choice together, so all three independent gates must appear. A
+# transcript sentence quoting an isolated button label cannot carry every gate
+# and falls through to idle chrome. Residual limit: an answer that quotes the
+# exact header and both exact choice labels verbatim inside the bottom region
+# can still match; line-anchoring the choices would remove that but risks a
+# false negative against the unconfirmed picker layout (selector glyphs and
+# indentation), so it waits for a live authenticated capture.
+[[rules]]
+id = "approval_request"
+state = "blocked"
+priority = 1000
+region = "bottom_non_empty_lines(20)"
+visible_blocker = true
+all = [
+  { any = [
+    { contains = ["TRAE requests permission to run a command"] },
+    { contains = ["TRAE requests permission to modify files"] },
+    { contains = ["TRAE requests additional permissions"] },
+    { contains = ["Command execution requires approval"] },
+    { contains = ["Permission request requires approval"] },
+  ] },
+  { any = [
+    { contains = ["Allow this request and continue"] },
+    { contains = ["Allow this request and keep the session permission mode"] },
+    { contains = ["Run the tool and continue"] },
+  ] },
+  { any = [
+    { contains = ["Deny this request"] },
+    { contains = ["Decline this request"] },
+    { contains = ["Cancel this request"] },
+    { contains = ["Cancel this tool call"] },
+  ] },
+]
+
+# Bundled CLI UI string for the running-turn interrupt affordance; not yet
+# observed on a live working screen. The binary contains only the bare
+# "Esc to interrupt" affordance, so the row ends at the phrase (plus optional
+# spinner prefix and trailing whitespace). Prose that opens with the phrase and
+# then continues ("Esc to interrupt is a nice feature.") does not match. If a
+# live capture shows status suffixes, add them as an explicit anchored set.
+[[rules]]
+id = "interrupt_working"
+state = "working"
+priority = 500
+region = "bottom_non_empty_lines(8)"
+visible_working = true
+line_regex = ['^\s*(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+)?Esc to interrupt\s*$']
+
+# Live idle composer: the mode line and the shortcuts hint are rendered
+# together at the bottom, with the placeholder prompt above the box.
+[[rules]]
+id = "composer_idle"
+state = "idle"
+priority = 150
+region = "bottom_non_empty_lines(8)"
+visible_idle = true
+all = [
+  { contains = ["? for shortcuts"] },
+  { any = [
+    { contains = ["shift+tab to cycle"] },
+    { contains = ["Ask TRAE CLI to do anything"] },
+  ] },
+]
+
+[[rules]]
+id = "no_live_state_evidence"
+state = "unknown"
+priority = 0
+region = "whole_recent"
+regex = ['(?s)^.*$']

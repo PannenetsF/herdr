@@ -65,10 +65,11 @@ pub enum Agent {
     Letta,
     Maki,
     Muse,
+    Traex,
 }
 
 impl Agent {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Pi,
         Self::Claude,
         Self::Codex,
@@ -93,9 +94,10 @@ impl Agent {
         Self::Letta,
         Self::Maki,
         Self::Muse,
+        Self::Traex,
     ];
 
-    pub const SCREEN_MANIFEST_AGENTS: [Self; 22] = [
+    pub const SCREEN_MANIFEST_AGENTS: [Self; 23] = [
         Self::Pi,
         Self::Claude,
         Self::Codex,
@@ -118,6 +120,7 @@ impl Agent {
         Self::Letta,
         Self::Maki,
         Self::Muse,
+        Self::Traex,
     ];
 }
 
@@ -147,6 +150,7 @@ pub fn agent_label(agent: Agent) -> &'static str {
         Agent::Letta => "letta",
         Agent::Maki => "maki",
         Agent::Muse => "muse",
+        Agent::Traex => "traex",
     }
 }
 
@@ -182,6 +186,9 @@ pub fn interactive_agent_executable(agent: Agent) -> &'static str {
         Agent::Letta => "letta",
         Agent::Maki => "maki",
         Agent::Muse => "muse",
+        // The canonical interactive command is `traex`; `traecli` is an
+        // alias/symlink to the same executable and maps to the same agent.
+        Agent::Traex => "traex",
     }
 }
 
@@ -222,6 +229,8 @@ fn lookup_agent(name: &str) -> Option<Agent> {
         "letta" | "letta-code" | "letta code" => Some(Agent::Letta),
         "maki" => Some(Agent::Maki),
         "muse" | "muse-code" | "muse-cli" => Some(Agent::Muse),
+        // `traecli` is a symlink/alias to the same `traex` executable.
+        "traex" | "traecli" => Some(Agent::Traex),
         _ if is_muse_versioned_binary(name) => Some(Agent::Muse),
         _ => None,
     }
@@ -345,6 +354,7 @@ pub(crate) fn session_identity_only_integration(source: &str, agent_label: &str)
         ("herdr:hermes", "hermes")
             | ("herdr:qwen", "qwen")
             | ("herdr:letta", "letta")
+            | ("herdr:traex", "traex")
             | ("herdr:antigravity_cli", "agy")
     )
 }
@@ -1110,6 +1120,7 @@ mod tests {
             (Agent::Letta, "letta"),
             (Agent::Maki, "maki"),
             (Agent::Muse, "muse"),
+            (Agent::Traex, "traex"),
         ];
         assert_eq!(expected.len(), Agent::ALL.len());
         for (agent, executable) in expected {
@@ -1161,6 +1172,16 @@ mod tests {
         assert_eq!(identify_agent("muse-bin"), None);
         assert_eq!(identify_agent("muse-bin-"), None);
         assert_eq!(identify_agent("muse-binary"), None);
+    }
+
+    #[test]
+    fn traex_and_traecli_resolve_to_one_agent() {
+        assert_eq!(identify_agent("traex"), Some(Agent::Traex));
+        assert_eq!(identify_agent("traecli"), Some(Agent::Traex));
+        assert_eq!(identify_agent("/usr/local/bin/traecli"), Some(Agent::Traex));
+        assert_eq!(agent_label(Agent::Traex), "traex");
+        assert_eq!(interactive_agent_executable(Agent::Traex), "traex");
+        assert!(Agent::SCREEN_MANIFEST_AGENTS.contains(&Agent::Traex));
     }
 
     #[test]

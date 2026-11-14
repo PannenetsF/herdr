@@ -515,6 +515,105 @@ pub(crate) fn experimental_letta_integration_status() -> Option<super::Experimen
     })
 }
 
+/// TRAE CLI (`traex`/`traecli`) is intentionally kept out of the frozen
+/// client endpoint `IntegrationTarget` enum so published generation-1 clients
+/// never receive an unknown variant. It is installable and reportable as an
+/// experimental CLI-only target until the agent registry replaces the enum.
+pub(crate) fn experimental_traex_integration_status() -> Option<super::ExperimentalIntegrationStatus>
+{
+    let dir = traex_dir().ok()?;
+    let path = dir.join("hooks").join(super::TRAEX_HOOK_INSTALL_NAME);
+    let (mut state, installed_version) =
+        integration_state_for_path(&path, super::TRAEX_INTEGRATION_VERSION);
+    // A version-correct script alone is not enough: the matching entry in
+    // hooks.json must also exist and be schema-valid, otherwise the hook never
+    // runs. Downgrade such a half installation to the repair-needed state.
+    if state == super::IntegrationStatusKind::Current
+        && !traex_managed_hook_entry_present(&dir.join("hooks.json"), &path)
+    {
+        state = super::IntegrationStatusKind::Outdated;
+    }
+    Some(super::ExperimentalIntegrationStatus {
+        label: "traex",
+        path,
+        state,
+        installed_version,
+        expected_version: super::TRAEX_INTEGRATION_VERSION,
+    })
+}
+
+/// True only when `hooks.json` parses and contains a managed SessionStart
+/// command for the installed hook path. Any parse or shape failure is a
+/// missing entry, not an error: status reporting must stay read-only.
+fn traex_managed_hook_entry_present(hooks_config_path: &Path, hook_path: &Path) -> bool {
+    let Ok(content) = fs::read_to_string(hooks_config_path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return false;
+    };
+    let expected_commands = super::config_edit::hook_command_variants(hook_path, Some("session"));
+    parsed
+        .get("hooks")
+        .and_then(|hooks| hooks.get("SessionStart"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry
+                    .get("hooks")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|hook_entries| {
+                        hook_entries.iter().any(|hook| {
+                            hook.get("type").and_then(serde_json::Value::as_str) == Some("command")
+                                && hook
+                                    .get("command")
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_some_and(|command| {
+                                        command_references_hook(
+                                            command,
+                                            &expected_commands,
+                                            hook_path,
+                                        )
+                                    })
+                        })
+                    })
+            })
+        })
+}
+
+/// Exact command spelling first (authoritative), then a semantic fallback for
+/// homes reached through equivalent path spellings (for example macOS `/tmp`
+/// versus `/private/tmp`, or a symlinked parent): unquote the path from the
+/// bash wrapper our own writer emits and compare canonical forms. Only runs
+/// when both paths exist, so a missing path keeps the literal comparison and
+/// no untrusted symlink is followed on a non-existent target. Non-bash command
+/// shapes (for example the Windows PowerShell wrapper) do not unquote and
+/// therefore keep exact-match behavior; that platform's no-follow equivalence
+/// is unverified.
+fn command_references_hook(
+    command: &str,
+    expected_commands: &[String],
+    expected_hook: &Path,
+) -> bool {
+    if expected_commands.iter().any(|expected| expected == command) {
+        return true;
+    }
+    let Some(quoted) = command.strip_prefix("bash '") else {
+        return false;
+    };
+    let Some(quoted) = quoted.strip_suffix("' session") else {
+        return false;
+    };
+    let stored_path = quoted.replace("'\"'\"'", "'");
+    let Ok(stored_canonical) = fs::canonicalize(Path::new(&stored_path)) else {
+        return false;
+    };
+    let Ok(expected_canonical) = fs::canonicalize(expected_hook) else {
+        return false;
+    };
+    stored_canonical == expected_canonical
+}
+
 pub(crate) fn parse_integration_version(content: &str) -> Option<u32> {
     content.lines().find_map(|line| {
         let marker_line = line

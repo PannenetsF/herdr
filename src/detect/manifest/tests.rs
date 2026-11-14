@@ -907,3 +907,163 @@ contains = ["active"]
 "#;
     assert!(parse_manifest(manifest).is_err());
 }
+
+// Mirrors the traex gating strategy with synthetic rules: an approval block
+// needs a permission header plus independent allow and deny controls together,
+// so transcript prose cannot override idle chrome. Bundled rule ids are never
+// frozen here.
+#[test]
+fn approval_gate_requires_header_and_both_choice_controls() {
+    with_manifest_dirs("traex-approval-gate", || {
+        write_local_codex(&rules_manifest(
+            r#"
+[[rules]]
+id = "approval_gate"
+state = "blocked"
+priority = 1000
+region = "bottom_non_empty_lines(20)"
+visible_blocker = true
+all = [
+  { any = [
+    { contains = ["CLI requests permission to run a command"] },
+    { contains = ["Command execution requires approval"] },
+  ] },
+  { any = [
+    { contains = ["Allow this request and continue"] },
+    { contains = ["Run the tool and continue"] },
+  ] },
+  { any = [
+    { contains = ["Deny this request"] },
+    { contains = ["Cancel this request"] },
+  ] },
+]
+
+[[rules]]
+id = "composer_idle"
+state = "idle"
+priority = 150
+region = "bottom_non_empty_lines(8)"
+visible_idle = true
+all = [
+  { contains = ["? for shortcuts"] },
+  { contains = ["Ask anything"] },
+]
+"#,
+        ));
+
+        let idle_chrome = "? for shortcuts\nAsk anything\n";
+
+        // Transcript prose quoting one choice label alongside idle chrome must
+        // stay idle: the header and the other control are absent.
+        let prose = format!(
+            "The assistant asked: \"Allow this request and continue?\" but the turn finished.\n{idle_chrome}"
+        );
+        assert_eq!(explain(Agent::Codex, &prose).state, AgentState::Idle);
+        let deny_prose = format!(
+            "You can press Esc or choose \"Cancel this request\" to stop it.\n{idle_chrome}"
+        );
+        assert_eq!(explain(Agent::Codex, &deny_prose).state, AgentState::Idle);
+
+        // Header with only one control group is still not a live dialog.
+        let header_and_allow =
+            format!("CLI requests permission to run a command\nAllow this request and continue\n{idle_chrome}");
+        assert_eq!(
+            explain(Agent::Codex, &header_and_allow).state,
+            AgentState::Idle
+        );
+        let header_and_deny =
+            format!("Command execution requires approval\nDeny this request\n{idle_chrome}");
+        assert_eq!(
+            explain(Agent::Codex, &header_and_deny).state,
+            AgentState::Idle
+        );
+
+        // A genuine permission dialog renders the header and both choice groups
+        // together.
+        let dialog = "CLI requests permission to run a command\n\nAllow this request and continue\nDeny this request\n";
+        let explained = explain(Agent::Codex, dialog);
+        assert_eq!(explained.state, AgentState::Blocked);
+        assert_eq!(
+            explained.matched_rule.as_ref().map(|rule| rule.id.as_str()),
+            Some("approval_gate")
+        );
+
+        // Alternative vocabulary from each of the three groups also gates.
+        let alt_dialog = "Command execution requires approval\n\nRun the tool and continue\nCancel this request\n";
+        assert_eq!(explain(Agent::Codex, alt_dialog).state, AgentState::Blocked);
+    });
+}
+
+// The working signal must be an anchored status-row shape, not a phrase that
+// can appear inside a finished answer's transcript prose.
+#[test]
+fn working_interrupt_rule_is_anchored_to_a_status_line() {
+    with_manifest_dirs("traex-interrupt-anchor", || {
+        write_local_codex(&rules_manifest(
+            r#"
+[[rules]]
+id = "interrupt_working"
+state = "working"
+priority = 500
+region = "bottom_non_empty_lines(8)"
+visible_working = true
+line_regex = ['^\s*(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+)?Esc to interrupt\s*$']
+
+[[rules]]
+id = "composer_idle"
+state = "idle"
+priority = 150
+region = "bottom_non_empty_lines(8)"
+visible_idle = true
+all = [
+  { contains = ["? for shortcuts"] },
+  { contains = ["Ask anything"] },
+]
+"#,
+        ));
+
+        let idle_chrome = "? for shortcuts\nAsk anything\n";
+
+        // Prose mentioning the interrupt affordance is not a status row.
+        let prose = format!("Tip: Press Esc to interrupt a running task.\n{idle_chrome}");
+        assert_eq!(explain(Agent::Codex, &prose).state, AgentState::Idle);
+        let prose_tail = format!(
+            "Remember: Esc to interrupt only works while a turn is running.\n{idle_chrome}"
+        );
+        assert_eq!(explain(Agent::Codex, &prose_tail).state, AgentState::Idle);
+        // A transcript line that opens with the affordance and then continues
+        // must also stay idle: the row ends at the phrase, not at arbitrary
+        // trailing text.
+        let line_opening_prose = format!("Esc to interrupt is a nice feature.\n{idle_chrome}");
+        assert_eq!(
+            explain(Agent::Codex, &line_opening_prose).state,
+            AgentState::Idle
+        );
+
+        // The bare status row, one with trailing whitespace, and one prefixed
+        // by a spinner glyph are the only known genuine shapes.
+        assert_eq!(
+            explain(Agent::Codex, "Esc to interrupt").state,
+            AgentState::Working
+        );
+        assert_eq!(
+            explain(Agent::Codex, "Esc to interrupt   ").state,
+            AgentState::Working
+        );
+        let spinner_row = "thinking\n⠹ Esc to interrupt\n";
+        let explained = explain(Agent::Codex, spinner_row);
+        assert_eq!(explained.state, AgentState::Working);
+        assert_eq!(
+            explained.matched_rule.as_ref().map(|rule| rule.id.as_str()),
+            Some("interrupt_working")
+        );
+        for spinner in ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] {
+            let row = format!("{spinner} Esc to interrupt");
+            assert_eq!(
+                explain(Agent::Codex, &row).state,
+                AgentState::Working,
+                "spinner {spinner} row must match"
+            );
+        }
+    });
+}

@@ -25,6 +25,9 @@ pub(crate) const GROK_CONFIG_DIR_ENV_VAR: &str = "GROK_CONFIG_DIR";
 pub(crate) const GROK_HOME_ENV_VAR: &str = "GROK_HOME";
 pub(crate) const HERMES_HOME_ENV_VAR: &str = "HERMES_HOME";
 pub(crate) const OPENCODE_CONFIG_DIR_ENV_VAR: &str = "OPENCODE_CONFIG_DIR";
+/// TRAE CLI (`traex`/`traecli`) home overrides; both default to `~/.trae`.
+pub(crate) const TRAE_HOME_ENV_VAR: &str = "TRAE_HOME";
+pub(crate) const TRAECLI_HOME_ENV_VAR: &str = "TRAECLI_HOME";
 
 pub(crate) fn apply_pane_base_env(cmd: &mut CommandBuilder) {
     cmd.env(crate::api::SOCKET_PATH_ENV_VAR, crate::api::socket_path());
@@ -191,6 +194,38 @@ pub(crate) fn qwen_dir() -> io::Result<PathBuf> {
 
 pub(crate) fn letta_dir() -> io::Result<PathBuf> {
     Ok(home_dir()?.join(".letta"))
+}
+
+pub(crate) fn traex_dir() -> io::Result<PathBuf> {
+    // The CLI resolves its home from `$TRAE_HOME` (or the legacy
+    // `$TRAECLI_HOME`) and otherwise uses `$HOME/.trae`. Overrides are made
+    // absolute against the install-time cwd: stored hook commands must keep
+    // working when TRAE CLI invokes them from another working directory.
+    let dir = if let Some(value) =
+        std::env::var_os(TRAE_HOME_ENV_VAR).filter(|value| !value.is_empty())
+    {
+        expand_tilde_path(PathBuf::from(value))?
+    } else if let Some(value) =
+        std::env::var_os(TRAECLI_HOME_ENV_VAR).filter(|value| !value.is_empty())
+    {
+        expand_tilde_path(PathBuf::from(value))?
+    } else {
+        home_dir()?.join(".trae")
+    };
+    Ok(absolute_path(dir))
+}
+
+/// Make a path absolute without resolving symlinks. Tilde-expanded and
+/// default paths are already absolute; relative overrides are joined against
+/// the current working directory.
+fn absolute_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    }
 }
 
 pub(crate) fn cursor_dir() -> io::Result<PathBuf> {

@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Map, Value};
 
@@ -24,6 +25,7 @@ use super::env::{
     antigravity_cli_dir, claude_dir, codex_dir, copilot_dir, cursor_dir, devin_dir, droid_dir,
     grok_dir, hermes_dir, hermes_plugin_dir, kilo_dir, kimi_dir, letta_dir, mastracode_dir,
     omp_extension_dir, opencode_dir, opencode_state_dir, pi_extension_dir, qodercli_dir, qwen_dir,
+    traex_dir,
 };
 use super::file_ops::{
     make_executable, remove_dir_all_if_exists, remove_file_if_exists, remove_legacy_bash_hook_file,
@@ -42,6 +44,7 @@ use super::types::{
     LettaUninstallResult, MastracodeInstallPaths, MastracodeUninstallResult, OmpInstallPaths,
     OmpUninstallResult, OpenCodeInstallPaths, OpenCodeUninstallResult, PiUninstallResult,
     QodercliInstallPaths, QodercliUninstallResult, QwenInstallPaths, QwenUninstallResult,
+    TraexInstallPaths, TraexUninstallResult,
 };
 use super::{
     ANTIGRAVITY_CLI_HOOK_ASSET, ANTIGRAVITY_CLI_HOOK_BLOCK_NAME, ANTIGRAVITY_CLI_HOOK_EVENTS,
@@ -61,7 +64,8 @@ use super::{
     OPENCODE_PLUGIN_INSTALL_NAME, OPENCODE_TUI_PLUGIN_ASSET, OPENCODE_TUI_PLUGIN_INSTALL_NAME,
     OPENCODE_TUI_PLUGIN_SPEC, PI_EXTENSION_ASSET, PI_EXTENSION_INSTALL_NAME, QODERCLI_HOOK_ASSET,
     QODERCLI_HOOK_EVENTS, QODERCLI_HOOK_INSTALL_NAME, QODERCLI_REMOVED_LIFECYCLE_HOOK_EVENTS,
-    QWEN_HOOK_ASSET, QWEN_HOOK_EVENTS, QWEN_HOOK_INSTALL_NAME,
+    QWEN_HOOK_ASSET, QWEN_HOOK_EVENTS, QWEN_HOOK_INSTALL_NAME, TRAEX_HOOK_ASSET,
+    TRAEX_HOOK_INSTALL_NAME, TRAEX_HOOK_TIMEOUT_MS,
 };
 
 fn ensure_extension_dir(dir: &Path, agent: &str) -> io::Result<()> {
@@ -1425,6 +1429,388 @@ pub(crate) fn uninstall_letta() -> io::Result<LettaUninstallResult> {
         settings_path,
         removed_hook_file,
         updated_settings,
+    })
+}
+
+fn ensure_traex_session_hook(hooks: &mut Map<String, Value>, command: String) -> io::Result<()> {
+    let entries = hooks
+        .entry("SessionStart".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| io::Error::other("hook entries for SessionStart must be an array"))?;
+
+    let already_installed = entries.iter().any(|entry| {
+        entry
+            .get("hooks")
+            .and_then(Value::as_array)
+            .is_some_and(|hook_entries| {
+                hook_entries.iter().any(|hook| {
+                    hook.get("type").and_then(Value::as_str) == Some("command")
+                        && hook.get("command").and_then(Value::as_str) == Some(command.as_str())
+                })
+            })
+    });
+    if already_installed {
+        return Ok(());
+    }
+
+    entries.push(json!({
+        "hooks": [{
+            "type": "command",
+            "command": command,
+            "timeout": TRAEX_HOOK_TIMEOUT_MS,
+        }],
+    }));
+    Ok(())
+}
+
+/// Full schema check for TRAE CLI's Claude Code-shaped `hooks.json`. Runs
+/// before any asset is written so a schema-invalid configuration cannot leave
+/// an orphaned managed script behind.
+fn validate_traex_hooks_config(hooks_file: &Value, hooks_config_path: &Path) -> io::Result<()> {
+    let Some(root) = hooks_file.as_object() else {
+        return Err(io::Error::other(format!(
+            "trae cli hooks file at {} must be a JSON object",
+            hooks_config_path.display()
+        )));
+    };
+    let Some(hooks) = root.get("hooks") else {
+        return Ok(());
+    };
+    let Some(hooks) = hooks.as_object() else {
+        return Err(io::Error::other(format!(
+            "trae cli hooks file hooks at {} must be a JSON object",
+            hooks_config_path.display()
+        )));
+    };
+    for (event, entries) in hooks {
+        let Some(entries) = entries.as_array() else {
+            return Err(io::Error::other(format!(
+                "hook entries for {event} in {} must be an array",
+                hooks_config_path.display()
+            )));
+        };
+        for entry in entries {
+            let Some(entry) = entry.as_object() else {
+                return Err(io::Error::other(format!(
+                    "a {event} hook entry in {} must be an object",
+                    hooks_config_path.display()
+                )));
+            };
+            let Some(hook_entries) = entry.get("hooks").and_then(Value::as_array) else {
+                return Err(io::Error::other(format!(
+                    "a {event} hook entry in {} must contain a hooks array",
+                    hooks_config_path.display()
+                )));
+            };
+            for hook in hook_entries {
+                let Some(hook) = hook.as_object() else {
+                    return Err(io::Error::other(format!(
+                        "a {event} hook in {} must be an object",
+                        hooks_config_path.display()
+                    )));
+                };
+                if hook
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                    || hook
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                {
+                    return Err(io::Error::other(format!(
+                        "a {event} hook in {} must have non-empty type and command strings",
+                        hooks_config_path.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse managed-asset destinations that could redirect or share writes.
+/// Every component inside the home (the `hooks/` directory and the asset
+/// itself) must be a real directory/file, never a symlink, and the asset must
+/// not carry multiple hard links.
+fn assert_managed_asset_path_safe(home: &Path, hook_path: &Path) -> io::Result<()> {
+    let relative = hook_path.strip_prefix(home).map_err(|_| {
+        io::Error::other(format!(
+            "hook path {} is not inside the trae cli home {}",
+            hook_path.display(),
+            home.display()
+        ))
+    })?;
+
+    let mut candidate = home.to_path_buf();
+    for component in relative.components() {
+        candidate.push(component.as_os_str());
+        let metadata = match fs::symlink_metadata(&candidate) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(io::Error::other(format!(
+                "refusing to install through symbolic link at {}; remove the link before retrying",
+                candidate.display()
+            )));
+        }
+    }
+
+    if hook_path.is_file() && crate::platform::config_file_link_count(hook_path)? > 1 {
+        return Err(io::Error::other(format!(
+            "refusing to replace hard-linked hook at {}; use a separate file before retrying",
+            hook_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// A same-name script is only Herdr-managed when it carries the integration
+/// ownership marker. User-created scripts without it must not be overwritten.
+fn hook_asset_is_managed(hook_path: &Path) -> io::Result<bool> {
+    let content = match fs::read_to_string(hook_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    Ok(content.contains(super::TRAEX_HOOK_OWNERSHIP_MARKER))
+}
+
+/// Sequence counter for unique staging names, mirroring the
+/// `config_file::Replacement` allocation so concurrent installers and a
+/// pre-created candidate never share a temp path.
+static NEXT_TRAEX_TEMP: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_traex_temp_sequence_for_test() {
+    NEXT_TRAEX_TEMP.store(0, Ordering::Relaxed);
+}
+
+/// Publish the managed hook atomically: allocate a unique staging file with
+/// the hardened `O_EXCL` primitive, write into it, then rename over the
+/// destination so an existing entry is replaced rather than followed. The
+/// destination and the staged file are both re-checked immediately before the
+/// rename to close the check-then-write window as far as same-directory
+/// operations allow.
+fn publish_managed_hook_asset(home: &Path, hook_path: &Path) -> io::Result<()> {
+    assert_managed_asset_path_safe(home, hook_path)?;
+    if hook_path.is_file() && !hook_asset_is_managed(hook_path)? {
+        return Err(io::Error::other(format!(
+            "refusing to replace unmanaged script at {}; move it aside before retrying",
+            hook_path.display()
+        )));
+    }
+
+    let parent = hook_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::other("hook path must have a parent directory"))?;
+
+    // `create_config_temporary` opens with create_new (O_EXCL/O_CREAT on Unix,
+    // CREATE_NEW on Windows), so a pre-created symlink or regular file at a
+    // candidate name returns AlreadyExists instead of being followed or
+    // truncated. Bounded retry over sequence-suffixed names mirrors
+    // `config_file::Replacement`; PID-only naming would be a predictable target.
+    let mut staged: Option<PathBuf> = None;
+    for _ in 0..128 {
+        let sequence = NEXT_TRAEX_TEMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".herdr-traex-hook-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        match crate::platform::create_config_temporary(&candidate, false) {
+            Ok(file) => {
+                drop(file);
+                staged = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let staged = staged.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a unique traex hook temporary file",
+        )
+    })?;
+
+    let publish = (|| {
+        fs::write(&staged, TRAEX_HOOK_ASSET)?;
+        make_executable(&staged)?;
+        // Refuse to rename anything that is not the single-link regular file we
+        // just created: a swap to a symlink or an extra hard link between
+        // creation and this point must not reach the asset name.
+        let staged_metadata = fs::symlink_metadata(&staged)?;
+        if !staged_metadata.file_type().is_file() {
+            return Err(io::Error::other(format!(
+                "staged traex hook at {} is not a regular file",
+                staged.display()
+            )));
+        }
+        if crate::platform::config_file_link_count(&staged)? > 1 {
+            return Err(io::Error::other(format!(
+                "staged traex hook at {} gained a hard link; aborting publication",
+                staged.display()
+            )));
+        }
+        assert_managed_asset_path_safe(home, hook_path)?;
+        if hook_path.is_file() && !hook_asset_is_managed(hook_path)? {
+            return Err(io::Error::other(format!(
+                "refusing to replace unmanaged script at {}; move it aside before retrying",
+                hook_path.display()
+            )));
+        }
+        crate::platform::replace_file(&staged, hook_path)
+    })();
+    if publish.is_err() {
+        let _ = remove_file_if_exists(&staged);
+    }
+    publish
+}
+
+pub(crate) fn install_traex() -> io::Result<TraexInstallPaths> {
+    let dir = traex_dir()?;
+    check_config_targets(&dir, &["hooks.json"])?;
+    if !dir.is_dir() {
+        return Err(io::Error::other(format!(
+            "trae cli home directory not found at {}. install traex/traecli first",
+            dir.display()
+        )));
+    }
+
+    let hooks_config_path = dir.join("hooks.json");
+    let mut hooks_file = if hooks_config_path.is_file() {
+        serde_json::from_str::<Value>(&fs::read_to_string(&hooks_config_path)?).map_err(|err| {
+            io::Error::other(format!(
+                "failed to parse {}: {err}",
+                hooks_config_path.display()
+            ))
+        })?
+    } else {
+        json!({})
+    };
+    // Validate the complete schema before touching the asset so every failure
+    // mode leaves the home directory without an orphaned managed script.
+    validate_traex_hooks_config(&hooks_file, &hooks_config_path)?;
+
+    let hooks_dir = dir.join("hooks");
+    fs::create_dir_all(&hooks_dir)?;
+    let hook_path = hooks_dir.join(TRAEX_HOOK_INSTALL_NAME);
+    publish_managed_hook_asset(&dir, &hook_path)?;
+
+    // TRAE CLI reads Claude Code-shaped hooks from `<home>/hooks.json`:
+    // a top-level `hooks` object keyed by event name, each event holding a
+    // list of entries with nested `{type: "command", command, timeout}`
+    // invocations. Session identity only; screen detection owns state.
+    let hooks = ensure_hooks_object(
+        &mut hooks_file,
+        &hooks_config_path,
+        "trae cli hooks file",
+        "trae cli hooks file hooks",
+    )?;
+    remove_hook_commands(hooks, "SessionStart", &hook_path, Some("session"))?;
+    ensure_traex_session_hook(hooks, hook_command(&hook_path, Some("session")))?;
+
+    write_config(
+        &hooks_config_path,
+        serde_json::to_string_pretty(&hooks_file)?,
+    )?;
+
+    Ok(TraexInstallPaths {
+        hook_path,
+        hooks_config_path,
+    })
+}
+
+/// Outcome of the uninstall-only config edit. `Malformed` means the file was
+/// unparseable or schema-invalid and was deliberately left byte-identical.
+enum TraexUninstallConfigOutcome {
+    Updated,
+    Untouched,
+    Malformed,
+}
+
+/// Uninstall-only tolerant entry removal. A config that cannot be parsed or
+/// that violates the hook schema is treated as having no removable entry: the
+/// malformed file is never rewritten or replaced, and ownership-marker-based
+/// script removal still proceeds in the caller.
+fn remove_traex_uninstall_hook_entry(
+    hooks_config_path: &Path,
+    hook_path: &Path,
+) -> io::Result<TraexUninstallConfigOutcome> {
+    let content = match fs::read_to_string(hooks_config_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(TraexUninstallConfigOutcome::Untouched)
+        }
+        Err(err) => return Err(err),
+    };
+    let Ok(mut hooks_file) = serde_json::from_str::<Value>(&content) else {
+        return Ok(TraexUninstallConfigOutcome::Malformed);
+    };
+    if validate_traex_hooks_config(&hooks_file, hooks_config_path).is_err() {
+        return Ok(TraexUninstallConfigOutcome::Malformed);
+    }
+    let Some(hooks) = hooks_file.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return Ok(TraexUninstallConfigOutcome::Untouched);
+    };
+    let removed = match remove_hook_commands(hooks, "SessionStart", hook_path, Some("session")) {
+        Ok(removed) => removed,
+        Err(_) => return Ok(TraexUninstallConfigOutcome::Malformed),
+    };
+    if removed {
+        write_config(
+            hooks_config_path,
+            serde_json::to_string_pretty(&hooks_file)?,
+        )?;
+        Ok(TraexUninstallConfigOutcome::Updated)
+    } else {
+        Ok(TraexUninstallConfigOutcome::Untouched)
+    }
+}
+
+pub(crate) fn uninstall_traex() -> io::Result<TraexUninstallResult> {
+    let dir = traex_dir()?;
+    let hook_path = dir.join("hooks").join(TRAEX_HOOK_INSTALL_NAME);
+    let hooks_config_path = dir.join("hooks.json");
+
+    let (updated_hooks, retained_malformed_hooks_config) =
+        match remove_traex_uninstall_hook_entry(&hooks_config_path, &hook_path)? {
+            TraexUninstallConfigOutcome::Updated => (true, false),
+            TraexUninstallConfigOutcome::Untouched => (false, false),
+            TraexUninstallConfigOutcome::Malformed => (false, true),
+        };
+
+    // Only remove a same-name script Herdr actually owns. A symlink or a
+    // marker-less user script is left in place and reported back.
+    let mut removed_hook_file = false;
+    let mut retained_unowned_hook_file = false;
+    match fs::symlink_metadata(&hook_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            retained_unowned_hook_file = true;
+        }
+        Ok(_) => {
+            if hook_asset_is_managed(&hook_path)? {
+                removed_hook_file = remove_file_if_exists(&hook_path)?;
+            } else {
+                retained_unowned_hook_file = true;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    Ok(TraexUninstallResult {
+        hook_path,
+        hooks_config_path,
+        removed_hook_file,
+        retained_unowned_hook_file,
+        retained_malformed_hooks_config,
+        updated_hooks,
     })
 }
 
