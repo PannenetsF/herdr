@@ -50,7 +50,14 @@ jobs:
       - name: Confirm the TRAE integration commit is in this tree
         shell: bash
         run: |
-          git log --oneline --no-decorate | grep -qi 'traex/traecli agent integration'
+          set -euo pipefail
+          # Source-level proof the TRAE work is present in this checkout.
+          test -f src/detect/manifests/traex.toml
+          test -f src/integration/assets/traex/herdr-agent-session.sh
+          # Grep a file, not a pipe: `git log | grep -q` under pipefail makes
+          # grep close early and git log die from SIGPIPE (exit 141).
+          git log --oneline --no-decorate > "$RUNNER_TEMP/commits.txt"
+          grep -qi 'traex/traecli agent integration' "$RUNNER_TEMP/commits.txt"
           echo "building $GITHUB_SHA which includes the reviewed TRAE commit"
 
       - name: Install Rust
@@ -123,18 +130,21 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ${{ matrix.name }}
-          # Version identity (binary reports the upstream Cargo version).
-          ./${{ matrix.name }} --version | tee /dev/stderr | grep -Eq '^herdr [0-9]+\.[0-9]+\.[0-9]+'
+          # Version identity (the binary reports the upstream Cargo version).
+          version_out="$(./${{ matrix.name }} --version)"
+          grep -Eq '^herdr [0-9]+\.[0-9]+\.[0-9]+' <<<"$version_out"
           # A version string alone does not prove TRAE support: assert the
           # traex/traecli CLI surface and the bundled detection manifest work.
-          ./${{ matrix.name }} integration install --help | grep -q traex
-          ./${{ matrix.name }} agent start --help | grep -q traex
+          install_help="$(./${{ matrix.name }} integration install --help)"
+          grep -q traex <<<"$install_help"
+          start_help="$(./${{ matrix.name }} agent start --help)"
+          grep -q traex <<<"$start_help"
           printf 'TRAE requests permission to run a command\nAllow this request and continue\nDeny this request\n' > blocked-screen.txt
-          ./${{ matrix.name }} agent explain --agent traex --file blocked-screen.txt --json \
-            | python3 -c 'import json,sys; assert json.load(sys.stdin)["state"] == "blocked"'
+          blocked_json="$(./${{ matrix.name }} agent explain --agent traex --file blocked-screen.txt --json)"
+          python3 -c 'import json,sys; assert json.load(sys.stdin)["state"] == "blocked"' <<<"$blocked_json"
           printf 'Thinking...\nEsc to interrupt\n' > working-screen.txt
-          ./${{ matrix.name }} agent explain --agent traex --file working-screen.txt --json \
-            | python3 -c 'import json,sys; assert json.load(sys.stdin)["state"] == "working"'
+          working_json="$(./${{ matrix.name }} agent explain --agent traex --file working-screen.txt --json)"
+          python3 -c 'import json,sys; assert json.load(sys.stdin)["state"] == "working"' <<<"$working_json"
           echo "TRAE CLI smoke passed on ${{ matrix.target }}"
 
       - name: Record build info and per-binary SHA256
