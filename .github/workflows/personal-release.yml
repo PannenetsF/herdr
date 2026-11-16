@@ -1,0 +1,159 @@
+name: Personal release
+
+# Builds the personal TRAE fork for the platforms this fork publishes and
+# uploads them as workflow artifacts. The repository's default GITHUB_TOKEN is
+# read-only, so this workflow does not create the GitHub Release itself: after
+# all jobs pass and the binaries are smoke-tested on their target runners, the
+# release is published via the `gh` CLI with a separately scoped token.
+#
+# Mirrors the upstream release build (ReleaseFast + SIMD, musl-static Linux,
+# bare uncompressed binaries named herdr-<os>-<arch>) but runs only on the
+# personal v*-traex.* tags and only in this repository.
+on:
+  push:
+    tags:
+      - "v*-traex.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  RUST_TOOLCHAIN_VERSION: 1.96.1
+  LIBGHOSTTY_VT_OPTIMIZE: ReleaseFast
+  LIBGHOSTTY_VT_SIMD: "true"
+
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            name: herdr-macos-aarch64
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            name: herdr-linux-x86_64
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            name: herdr-linux-aarch64
+
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Confirm the TRAE integration commit is in this tree
+        shell: bash
+        run: |
+          git log --oneline --no-decorate | grep -qi 'traex/traecli agent integration'
+          echo "building $GITHUB_SHA which includes the reviewed TRAE commit"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+          targets: ${{ matrix.target }}
+
+      - name: Install Zig
+        uses: vercel-labs/setup-zig@83c1594f26b86da8a9a8ddd9b5ee5f3af0f96943 # v1.0.2
+        with:
+          version: 0.16.0
+
+      - name: Prefer official Ubuntu mirrors over Azure
+        if: runner.os == 'Linux'
+        run: |
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt
+            echo "Using apt mirrors:"
+            cat /etc/apt/apt-mirrors.txt
+          fi
+
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo find /etc/apt/sources.list.d -type f \( -iname '*microsoft*' -o -iname '*azure-cli*' \) -print -delete
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build musl-tools gcc-aarch64-linux-gnu crossbuild-essential-arm64
+
+      - name: Install macOS build tools
+        if: runner.os == 'macOS'
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake ninja
+
+      - name: Set Linux aarch64 linker
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
+
+      - name: Remove Zig caches
+        shell: bash
+        run: rm -rf .zig-cache vendor/libghostty-vt/.zig-cache vendor/libghostty-vt/zig-out
+
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package artifact
+        shell: bash
+        run: cp target/${{ matrix.target }}/release/herdr ${{ matrix.name }}
+
+      - name: Linux static-link and ABI checks
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          file ${{ matrix.name }} | tee BUILD_INFO.txt
+          ldd ${{ matrix.name }} 2>&1 | tee -a BUILD_INFO.txt
+          grep -q "statically linked" BUILD_INFO.txt
+          if nm -u ${{ matrix.name }} 2>/dev/null | grep -E '(__cxa|GLIBCXX|CXXABI|_ZSt)'; then
+            echo "error: Linux artifact has unresolved C++ runtime symbols" >&2
+            exit 1
+          fi
+
+      - name: macOS file check
+        if: runner.os == 'macOS'
+        shell: bash
+        run: file ${{ matrix.name }} | tee BUILD_INFO.txt
+
+      - name: Smoke test the binary on its target runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ${{ matrix.name }}
+          # Version identity (binary reports the upstream Cargo version).
+          ./${{ matrix.name }} --version | tee /dev/stderr | grep -Eq '^herdr [0-9]+\.[0-9]+\.[0-9]+'
+          # A version string alone does not prove TRAE support: assert the
+          # traex/traecli CLI surface and the bundled detection manifest work.
+          ./${{ matrix.name }} integration install --help | grep -q traex
+          ./${{ matrix.name }} agent start --help | grep -q traex
+          printf 'TRAE requests permission to run a command\nAllow this request and continue\nDeny this request\n' > blocked-screen.txt
+          ./${{ matrix.name }} agent explain --agent traex --file blocked-screen.txt --json \
+            | python3 -c 'import json,sys; assert json.load(sys.stdin)["state"] == "blocked"'
+          printf 'Thinking...\nEsc to interrupt\n' > working-screen.txt
+          ./${{ matrix.name }} agent explain --agent traex --file working-screen.txt --json \
+            | python3 -c 'import json,sys; assert json.load(sys.stdin)["state"] == "working"'
+          echo "TRAE CLI smoke passed on ${{ matrix.target }}"
+
+      - name: Record build info and per-binary SHA256
+        shell: bash
+        run: |
+          {
+            echo "commit=$GITHUB_SHA"
+            echo "target=${{ matrix.target }}"
+            echo "libghostty_vt_optimize=$LIBGHOSTTY_VT_OPTIMIZE"
+            echo "libghostty_vt_simd=$LIBGHOSTTY_VT_SIMD"
+          } >> BUILD_INFO.txt
+          python3 -c "import hashlib, pathlib; a = pathlib.Path('${{ matrix.name }}'); print(f'sha256={hashlib.sha256(a.read_bytes()).hexdigest()}  {a.name}')" >> BUILD_INFO.txt
+          cat BUILD_INFO.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            ${{ matrix.name }}
+            BUILD_INFO.txt
+          retention-days: 30
