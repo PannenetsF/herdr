@@ -113,12 +113,9 @@ jobs:
         run: |
           set -euo pipefail
           file ${{ matrix.name }} | tee BUILD_INFO.txt
-          ldd ${{ matrix.name }} 2>&1 | tee -a BUILD_INFO.txt
-          # `file` must report a statically linked ELF (ldd then says "not a
-          # dynamic executable"). This is the upstream shipping-pipeline gate;
-          # the manual workflow's extra `nm -u` C++-symbol grep misfires on the
-          # cross-linked aarch64 keg because benign weak-undefined symbols remain
-          # in a static binary, so correctness is proven by actually running it.
+          # ldd exits non-zero on a static or foreign-architecture binary, so
+          # record it best-effort; the `file` static assertion below is the gate.
+          ldd ${{ matrix.name }} 2>&1 | tee -a BUILD_INFO.txt || true
           grep -q "statically linked" BUILD_INFO.txt
 
       - name: macOS file check
