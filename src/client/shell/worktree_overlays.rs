@@ -1,12 +1,31 @@
 use super::*;
 
+pub(super) fn worktree_create_popup_rect(area: Rect) -> Option<Rect> {
+    let popup = popup(area, 68, 12)?;
+    (popup.height >= 12).then_some(popup)
+}
+
+pub(super) fn worktree_open_popup_rect(
+    area: Rect,
+    open: &ClientWorktreeOpenOverlay,
+) -> Option<Rect> {
+    let popup_height = (open.entries.len().saturating_mul(2) + 7).clamp(12, 26) as u16;
+    let popup = popup(area, 96, popup_height)?;
+    (popup.height >= 10).then_some(popup)
+}
+
+pub(super) fn worktree_remove_popup_rect(area: Rect) -> Option<Rect> {
+    let popup = popup(area, 72, 10)?;
+    (popup.height >= 9).then_some(popup)
+}
+
 pub(super) fn render_worktree_create_overlay(
     b: &mut Buffer,
     create: &ClientWorktreeCreateOverlay,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    let popup = popup(b.area, 68, 12)?;
-    let inner = panel(b, popup, p.accent, p.panel_bg)?;
+    let popup = worktree_create_popup_rect(b.area)?;
+    let inner = dimmed_panel(b, popup, p.accent, p.panel_bg)?;
     put_text(
         b,
         inner.x,
@@ -111,9 +130,8 @@ pub(super) fn render_worktree_open_overlay(
     open: &ClientWorktreeOpenOverlay,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    let popup_height = (open.entries.len().saturating_mul(2) + 7).clamp(12, 26) as u16;
-    let popup = popup(b.area, 96, popup_height)?;
-    let inner = panel(b, popup, p.accent, p.panel_bg)?;
+    let popup = worktree_open_popup_rect(b.area, open)?;
+    let inner = dimmed_panel(b, popup, p.accent, p.panel_bg)?;
     put_text(
         b,
         inner.x,
@@ -188,7 +206,7 @@ pub(super) fn render_worktree_open_overlay(
         inner.width,
         inner.height.saturating_sub(6),
     );
-    let visible_count = (body.height / 2).max(1) as usize;
+    let visible_count = usize::from(body.height / 2);
     let selected_position = filtered
         .iter()
         .position(|index| *index == open.selected)
@@ -239,7 +257,7 @@ pub(super) fn render_worktree_open_overlay(
             },
         );
     }
-    if filtered.is_empty() {
+    if filtered.is_empty() && body.height > 0 {
         put_text(
             b,
             body.x,
@@ -310,8 +328,8 @@ pub(super) fn render_worktree_remove_overlay(
     remove: &ClientWorktreeRemoveOverlay,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    let popup = popup(b.area, 72, 10)?;
-    let inner = panel(b, popup, p.red, p.panel_bg)?;
+    let popup = worktree_remove_popup_rect(b.area)?;
+    let inner = dimmed_panel(b, popup, p.red, p.panel_bg)?;
     put_text(
         b,
         inner.x,

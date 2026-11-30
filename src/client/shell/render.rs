@@ -9,21 +9,48 @@ mod tabs;
 
 pub(super) use super::agent_sidebar::{ordered_agent_pane_ids, render_agent_panel};
 pub(super) use super::aggregate_navigation::navigator_rows as client_navigator_rows;
-pub(super) use overlays::{render_client_overlay, render_context_menu, render_global_menu};
+pub(super) use overlays::{
+    overlay_fits_area, render_client_overlay, render_context_menu, render_global_menu,
+    OverlayRender,
+};
 pub(super) use sidebar::{render_collapsed_sidebar, render_sidebar, workspace_entries};
 pub(super) use tabs::{render_tab_bar, tab_bar_status_width};
+
+#[derive(Clone, Copy)]
+pub(in crate::client::shell) struct SidebarChrome {
+    pub(in crate::client::shell) show_divider: bool,
+    pub(in crate::client::shell) show_toggle: bool,
+}
+
+impl SidebarChrome {
+    pub(in crate::client::shell) const DESKTOP: Self = Self {
+        show_divider: true,
+        show_toggle: true,
+    };
+
+    pub(in crate::client::shell) const FULL_SCREEN_FALLBACK: Self = Self {
+        show_divider: false,
+        show_toggle: false,
+    };
+}
 
 pub(in crate::client::shell) fn render_sidebar_background(
     buffer: &mut Buffer,
     area: Rect,
     palette: &Palette,
+    show_divider: bool,
 ) {
+    if area.is_empty() {
+        return;
+    }
     buffer.set_style(area, Style::default().bg(palette.sidebar_bg));
-    let separator_x = area.right().saturating_sub(1);
-    for y in area.y..area.bottom() {
-        if let Some(cell) = buffer.cell_mut((separator_x, y)) {
-            cell.set_symbol("│");
-            cell.set_style(Style::default().fg(palette.surface_dim));
+    if show_divider {
+        let separator_x = area.right().saturating_sub(1);
+        for y in area.y..area.bottom() {
+            if let Some(cell) = buffer.cell_mut((separator_x, y)) {
+                cell.set_symbol("│");
+                cell.set_style(Style::default().fg(palette.surface_dim));
+            }
         }
     }
 }
@@ -242,12 +269,71 @@ pub(super) struct ShellRenderState<'a> {
     pub(super) reveal_focused_workspace: &'a mut bool,
     pub(super) reveal_focused_tab: &'a mut bool,
     pub(super) sidebar_collapsed: bool,
+    pub(super) show_spaces_section: bool,
     pub(super) sidebar_section_split: f32,
     pub(super) tab_drag_insert_index: Option<usize>,
     pub(super) selected_workspace_id: Option<&'a WorkspaceNavigationTarget>,
     pub(super) reveal_navigation_workspace: &'a mut bool,
     pub(super) dragged_workspace_id: Option<&'a str>,
     pub(super) workspace_drop_indicator_row: Option<u16>,
+}
+
+pub(super) fn render_sidebar_panel(
+    buffer: &mut Buffer,
+    area: Rect,
+    snapshot: Option<&ClientShellSnapshot>,
+    healthy_local: bool,
+    config: &ClientShellConfig,
+    state: &mut ShellRenderState<'_>,
+    chrome: SidebarChrome,
+    hits: &mut ShellHitMap,
+) {
+    if area.width == 0 {
+        return;
+    }
+    if state.sidebar_collapsed {
+        if state.endpoints.len() == 1 {
+            render_collapsed_sidebar(
+                buffer,
+                area,
+                snapshot,
+                config,
+                state
+                    .selected_workspace_id
+                    .map(|target| target.workspace_id.as_str()),
+                state.show_spaces_section,
+                hits,
+            );
+        } else {
+            super::endpoint_sidebar::render_collapsed(buffer, area, snapshot, config, state, hits);
+        }
+    } else if healthy_local {
+        if let Some(snapshot) = snapshot {
+            render_sidebar(buffer, area, snapshot, config, state, chrome, hits);
+        }
+    } else {
+        super::endpoint_sidebar::render_expanded(
+            buffer, area, snapshot, config, state, chrome, hits,
+        );
+    }
+}
+
+pub(super) fn clear_non_capture_hits(hits: &mut ShellHitMap) {
+    hits.sidebar_divider = Rect::default();
+    hits.sidebar_section_divider = Rect::default();
+    hits.workspace_scrollbar = Rect::default();
+    hits.agent_scrollbar = Rect::default();
+    hits.agent_sort_toggle = Rect::default();
+    hits.new_workspace = Rect::default();
+    hits.global_launcher = Rect::default();
+    hits.machines.clear();
+    hits.workspaces.clear();
+    hits.agents.clear();
+    hits.endpoint_agents.clear();
+    hits.tab_scroll_left = Rect::default();
+    hits.tab_scroll_right = Rect::default();
+    hits.new_tab = Rect::default();
+    hits.pane_splits.clear();
 }
 
 pub(super) fn render_shell(
@@ -268,46 +354,16 @@ pub(super) fn render_shell(
         );
     }
     if layout.sidebar.width > 0 {
-        if state.endpoints.len() > 1 {
-            if state.sidebar_collapsed {
-                super::endpoint_sidebar::render_collapsed(
-                    buffer,
-                    layout.sidebar,
-                    config,
-                    &mut state,
-                    &mut hits,
-                );
-            } else {
-                super::endpoint_sidebar::render_expanded(
-                    buffer,
-                    layout.sidebar,
-                    Some(snapshot),
-                    config,
-                    &mut state,
-                    &mut hits,
-                );
-            }
-        } else if state.sidebar_collapsed {
-            render_collapsed_sidebar(
-                buffer,
-                layout.sidebar,
-                snapshot,
-                config,
-                state
-                    .selected_workspace_id
-                    .map(|target| target.workspace_id.as_str()),
-                &mut hits,
-            );
-        } else {
-            render_sidebar(
-                buffer,
-                layout.sidebar,
-                snapshot,
-                config,
-                &mut state,
-                &mut hits,
-            );
-        }
+        render_sidebar_panel(
+            buffer,
+            layout.sidebar,
+            Some(snapshot),
+            state.endpoints.len() == 1,
+            config,
+            &mut state,
+            SidebarChrome::DESKTOP,
+            &mut hits,
+        );
     }
     if layout.tab_bar.height > 0 {
         render_tab_bar(
@@ -322,20 +378,7 @@ pub(super) fn render_shell(
         );
     }
     if !config.mouse_capture {
-        hits.sidebar_divider = Rect::default();
-        hits.sidebar_section_divider = Rect::default();
-        hits.workspace_scrollbar = Rect::default();
-        hits.agent_scrollbar = Rect::default();
-        hits.agent_sort_toggle = Rect::default();
-        hits.new_workspace = Rect::default();
-        hits.machines.clear();
-        hits.workspaces.clear();
-        hits.agents.clear();
-        hits.endpoint_agents.clear();
-        hits.tab_scroll_left = Rect::default();
-        hits.tab_scroll_right = Rect::default();
-        hits.new_tab = Rect::default();
-        hits.pane_splits.clear();
+        clear_non_capture_hits(&mut hits);
     }
     hits
 }

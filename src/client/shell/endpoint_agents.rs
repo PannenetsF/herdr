@@ -51,6 +51,8 @@ pub(super) fn render_expanded(
     config: &ClientShellConfig,
     agent_scroll: &mut usize,
     hits: &mut ShellHitMap,
+    show_top_divider: bool,
+    header_reserve_right: u16,
 ) {
     if !super::agent_sidebar::render_agent_panel_header(
         buffer,
@@ -58,6 +60,8 @@ pub(super) fn render_expanded(
         agent_view_label,
         config,
         hits,
+        show_top_divider,
+        header_reserve_right,
     ) {
         return;
     }
@@ -70,6 +74,7 @@ pub(super) fn render_expanded(
         config,
         agent_scroll,
         hits,
+        show_top_divider,
         |row| row.agent.rows.len(),
         |buffer, rect, row, hits| {
             super::agent_sidebar::render_agent_row(buffer, rect, &row.agent, config);

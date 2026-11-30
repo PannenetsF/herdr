@@ -23,7 +23,7 @@ impl ClientShellState {
 
     fn set_sidebar_section_from_row(&mut self, row: u16, outcome: &mut ClientShellInput) {
         let divider = self.hits.sidebar_divider;
-        if divider.height == 0 {
+        if divider.height == 0 || self.hits.sidebar_section_divider.is_empty() {
             return;
         }
         let ratio = row.saturating_sub(divider.y) as f32 / divider.height as f32;
@@ -685,7 +685,7 @@ impl ClientShellState {
         let point = (mouse.column, mouse.row);
         if self.mode == ClientShellMode::Navigate
             && self.workspace_preview_action_blocked()
-            && self.overlay.is_none()
+            && self.active_overlay().is_none()
             && !self.mobile_layout_active()
             && mouse.kind == MouseEventKind::Down(MouseButton::Left)
         {
@@ -693,7 +693,7 @@ impl ClientShellState {
             self.navigate_workspace_id = None;
             outcome.repaint = true;
         }
-        if matches!(self.overlay, Some(ClientShellOverlay::Onboarding)) {
+        if matches!(self.active_overlay(), Some(ClientShellOverlay::Onboarding)) {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                 && super::contains(self.hits.overlay_primary, point)
             {
@@ -702,7 +702,7 @@ impl ClientShellState {
             return;
         }
         if matches!(
-            self.overlay,
+            self.active_overlay(),
             Some(ClientShellOverlay::ProductAnnouncement(_))
         ) {
             match mouse.kind {
@@ -768,7 +768,10 @@ impl ClientShellState {
             }
             return;
         }
-        if matches!(self.overlay, Some(ClientShellOverlay::ReleaseNotes(_))) {
+        if matches!(
+            self.active_overlay(),
+            Some(ClientShellOverlay::ReleaseNotes(_))
+        ) {
             let (close, track, metrics) = self
                 .current_release_notes_input_geometry()
                 .map(|(close, track, metrics)| (close, track, Some(metrics)))
@@ -947,7 +950,7 @@ impl ClientShellState {
         }
         if self.config.mouse_capture
             && !self.replaying_url_click
-            && self.overlay.is_none()
+            && self.active_overlay().is_none()
             && self.mode == ClientShellMode::Terminal
             && mouse.kind == MouseEventKind::Down(MouseButton::Left)
             && mouse
@@ -997,7 +1000,8 @@ impl ClientShellState {
                 return;
             }
         }
-        if self.visible_endpoint_notice.is_some()
+        if self.active_overlay().is_none()
+            && self.visible_endpoint_notice.is_some()
             && mouse.kind == MouseEventKind::Down(MouseButton::Left)
             && super::contains(self.hits.notification_toast, point)
         {
@@ -1005,7 +1009,7 @@ impl ClientShellState {
             outcome.repaint = true;
             return;
         }
-        if self.overlay.is_none()
+        if self.active_overlay().is_none()
             && self.mode == ClientShellMode::Terminal
             && self
                 .visible_notification
@@ -1021,13 +1025,16 @@ impl ClientShellState {
             return;
         }
         if mouse.kind == MouseEventKind::Drag(MouseButton::Left) {
+            self.clear_spaces_drag_state_if_hidden();
             match self.chrome_drag.as_ref() {
                 Some(ClientChromeDrag::SidebarWidth) => {
                     self.set_sidebar_width_from_column(mouse.column, outcome);
                     return;
                 }
                 Some(ClientChromeDrag::SidebarSection) => {
-                    self.set_sidebar_section_from_row(mouse.row, outcome);
+                    if !self.hits.sidebar_section_divider.is_empty() {
+                        self.set_sidebar_section_from_row(mouse.row, outcome);
+                    }
                     return;
                 }
                 Some(ClientChromeDrag::WorkspaceScrollbar { grab_row_offset }) => {
@@ -1256,6 +1263,7 @@ impl ClientShellState {
             }
         }
         if mouse.kind == MouseEventKind::Up(MouseButton::Left) {
+            self.clear_spaces_drag_state_if_hidden();
             if let Some(drag) = self.chrome_drag.take() {
                 self.workspace_press = None;
                 self.tab_press = None;
@@ -1357,8 +1365,13 @@ impl ClientShellState {
                             );
                         }
                     }
-                    ClientChromeDrag::SidebarWidth | ClientChromeDrag::SidebarSection => {
+                    ClientChromeDrag::SidebarWidth => {
                         self.persist_chrome_preferences(outcome);
+                    }
+                    ClientChromeDrag::SidebarSection => {
+                        if !self.hits.sidebar_section_divider.is_empty() {
+                            self.persist_chrome_preferences(outcome);
+                        }
                     }
                     ClientChromeDrag::WorkspaceScrollbar { .. }
                     | ClientChromeDrag::AgentScrollbar { .. }
@@ -1383,7 +1396,10 @@ impl ClientShellState {
                 return;
             }
         }
-        if matches!(self.overlay, Some(ClientShellOverlay::GlobalMenu(_))) {
+        if matches!(
+            self.active_overlay(),
+            Some(ClientShellOverlay::GlobalMenu(_))
+        ) {
             let row_hit = self
                 .hits
                 .global_menu_rows
@@ -1414,7 +1430,10 @@ impl ClientShellState {
             }
             return;
         }
-        if matches!(self.overlay, Some(ClientShellOverlay::ContextMenu(_))) {
+        if matches!(
+            self.active_overlay(),
+            Some(ClientShellOverlay::ContextMenu(_))
+        ) {
             let row_hit = self
                 .hits
                 .context_menu_rows
@@ -1443,7 +1462,7 @@ impl ClientShellState {
             return;
         }
         if matches!(
-            self.overlay,
+            self.active_overlay(),
             Some(
                 ClientShellOverlay::WorktreeCreate(_)
                     | ClientShellOverlay::WorktreeOpen(_)
@@ -1519,7 +1538,7 @@ impl ClientShellState {
             }
             return;
         }
-        if matches!(self.overlay, Some(ClientShellOverlay::Settings(_))) {
+        if matches!(self.active_overlay(), Some(ClientShellOverlay::Settings(_))) {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                 if let Some((_, section)) = self
                     .hits
@@ -1570,7 +1589,7 @@ impl ClientShellState {
             }
             return;
         }
-        if matches!(self.overlay, Some(ClientShellOverlay::Help(_))) {
+        if matches!(self.active_overlay(), Some(ClientShellOverlay::Help(_))) {
             match mouse.kind {
                 MouseEventKind::ScrollUp => {
                     if let Some(ClientShellOverlay::Help(help)) = self.overlay.as_mut() {
@@ -1641,7 +1660,10 @@ impl ClientShellState {
             }
             return;
         }
-        if matches!(self.overlay, Some(ClientShellOverlay::Navigator(_))) {
+        if matches!(
+            self.active_overlay(),
+            Some(ClientShellOverlay::Navigator(_))
+        ) {
             let row_hit = self
                 .hits
                 .navigator_rows
@@ -1714,7 +1736,7 @@ impl ClientShellState {
             }
             return;
         }
-        if self.overlay.is_some() {
+        if self.active_overlay().is_some() {
             if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
                 return;
             }
@@ -1941,16 +1963,13 @@ impl ClientShellState {
                 self.tab_press = None;
                 self.chrome_drag = None;
                 // The toggle is painted over the agent scrollbar's last cell.
-                if super::contains(self.hits.sidebar_toggle, point) {
-                    self.sidebar_collapsed = !self.sidebar_collapsed;
-                    self.sidebar_collapsed_manual = true;
-                    self.invalidate_pane_surface();
-                    outcome.repaint = true;
-                    outcome.resize = true;
-                    self.persist_chrome_preferences(outcome);
+                if !self.mobile_layout_active() && super::contains(self.hits.sidebar_toggle, point)
+                {
+                    self.toggle_sidebar(outcome);
                     return;
                 }
-                if super::contains(self.hits.sidebar_divider, point) {
+                if !self.mobile_layout_active() && super::contains(self.hits.sidebar_divider, point)
+                {
                     let now = std::time::Instant::now();
                     let double_click = self.last_sidebar_divider_click.is_some_and(|last| {
                         now.duration_since(last) <= std::time::Duration::from_millis(350)
@@ -1970,29 +1989,33 @@ impl ClientShellState {
                     return;
                 }
                 if super::contains(self.hits.sidebar_section_divider, point) {
-                    self.chrome_drag = Some(ClientChromeDrag::SidebarSection);
-                    self.set_sidebar_section_from_row(mouse.row, outcome);
+                    if self.show_spaces_section() {
+                        self.chrome_drag = Some(ClientChromeDrag::SidebarSection);
+                        self.set_sidebar_section_from_row(mouse.row, outcome);
+                    }
                     return;
                 }
                 if super::contains(self.hits.workspace_scrollbar, point) {
-                    if let Some(metrics) = self.hits.workspace_scroll_metrics {
-                        if let Some(grab_row_offset) = crate::ui::scrollbar_thumb_grab_offset(
-                            metrics,
-                            self.hits.workspace_scrollbar,
-                            mouse.row,
-                        ) {
-                            self.chrome_drag =
-                                Some(ClientChromeDrag::WorkspaceScrollbar { grab_row_offset });
-                        } else {
-                            let offset = crate::ui::scrollbar_offset_from_row(
+                    if self.show_spaces_section() {
+                        if let Some(metrics) = self.hits.workspace_scroll_metrics {
+                            if let Some(grab_row_offset) = crate::ui::scrollbar_thumb_grab_offset(
                                 metrics,
                                 self.hits.workspace_scrollbar,
                                 mouse.row,
-                            );
-                            let next = metrics.max_offset_from_bottom.saturating_sub(offset);
-                            if next != self.workspace_scroll {
-                                self.workspace_scroll = next;
-                                outcome.repaint = true;
+                            ) {
+                                self.chrome_drag =
+                                    Some(ClientChromeDrag::WorkspaceScrollbar { grab_row_offset });
+                            } else {
+                                let offset = crate::ui::scrollbar_offset_from_row(
+                                    metrics,
+                                    self.hits.workspace_scrollbar,
+                                    mouse.row,
+                                );
+                                let next = metrics.max_offset_from_bottom.saturating_sub(offset);
+                                if next != self.workspace_scroll {
+                                    self.workspace_scroll = next;
+                                    outcome.repaint = true;
+                                }
                             }
                         }
                     }
@@ -2110,7 +2133,13 @@ impl ClientShellState {
                         start_row: mouse.row,
                     });
                 if let Some(workspace_press) = workspace_press {
-                    self.workspace_press = Some(workspace_press);
+                    if self.show_spaces_section() {
+                        self.workspace_press = Some(workspace_press);
+                    } else {
+                        // A remote-preview click exits Navigate and hides the temporary Spaces
+                        // section, so no later release can complete a press against those hits.
+                        self.finish_endpoint_workspace_press(workspace_press, outcome);
+                    }
                     return;
                 }
                 let tab_press = self

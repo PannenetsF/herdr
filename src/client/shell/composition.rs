@@ -19,7 +19,111 @@ fn restore_mode_bar(
     }
 }
 
+macro_rules! shell_render_state {
+    (
+        $self:expr,
+        sidebar_collapsed: $sidebar_collapsed:expr,
+        show_spaces_section: $show_spaces_section:expr,
+        selected_workspace_id: $selected_workspace_id:expr,
+        tab_drag_insert_index: $tab_drag_insert_index:expr,
+        dragged_workspace_id: $dragged_workspace_id:expr,
+        workspace_drop_indicator_row: $workspace_drop_indicator_row:expr $(,)?
+    ) => {
+        render::ShellRenderState {
+            machine_diagnostics: &$self.machine_diagnostics,
+            endpoints: &$self.endpoints,
+            active_endpoint_id: &$self.active_endpoint_id,
+            collapsed_endpoints: &$self.collapsed_endpoints,
+            collapsed_groups: &$self.collapsed_groups,
+            remote_collapsed_groups: &$self.remote_collapsed_groups,
+            workspace_scroll: &mut $self.workspace_scroll,
+            agent_scroll: &mut $self.agent_scroll,
+            tab_scroll: &mut $self.tab_scroll,
+            reveal_focused_workspace: &mut $self.reveal_focused_workspace,
+            reveal_focused_tab: &mut $self.reveal_focused_tab,
+            sidebar_collapsed: $sidebar_collapsed,
+            show_spaces_section: $show_spaces_section,
+            sidebar_section_split: $self.sidebar_section_split,
+            tab_drag_insert_index: $tab_drag_insert_index,
+            selected_workspace_id: $selected_workspace_id,
+            reveal_navigation_workspace: &mut $self.reveal_navigation_workspace,
+            dragged_workspace_id: $dragged_workspace_id,
+            workspace_drop_indicator_row: $workspace_drop_indicator_row,
+        }
+    };
+}
+
 impl ClientShellState {
+    fn resolve_workspace_selection(&self) -> (bool, Option<WorkspaceNavigationTarget>) {
+        let valid_navigation_target = self.mode == ClientShellMode::Navigate
+            && self
+                .navigate_workspace_id
+                .as_ref()
+                .is_some_and(|target| self.navigation_target_valid(target));
+        let selected = if valid_navigation_target {
+            self.navigate_workspace_id.clone()
+        } else {
+            self.pending_workspace_highlight
+                .as_ref()
+                .filter(|pending| {
+                    self.mode != ClientShellMode::Navigate
+                        && pending.target.endpoint_id == self.active_endpoint_id
+                        && self.navigation_target_valid(&pending.target)
+                })
+                .map(|pending| pending.target.clone())
+        };
+        (valid_navigation_target, selected)
+    }
+
+    fn apply_mode_bar_to_frame(
+        &mut self,
+        frame: &mut FrameData,
+        layout: ClientShellLayout,
+        mode_bar_area: Rect,
+        update_available: bool,
+        occlusion: &mut crate::kitty_graphics::surface::Occlusion,
+    ) {
+        if (self.mode == ClientShellMode::Terminal && self.endpoint_error.is_none())
+            || mode_bar_area.is_empty()
+        {
+            return;
+        }
+        let bar_y = mode_bar_area
+            .y
+            .saturating_add(mode_bar_area.height.saturating_sub(1));
+        if bar_y >= frame.height || mode_bar_area.x >= frame.width {
+            return;
+        }
+        let bar_width = mode_bar_area
+            .width
+            .min(frame.width.saturating_sub(mode_bar_area.x));
+        let mut bar_buffer = Buffer::empty(Rect::new(0, 0, frame.width, 1));
+        let Some(rendered) = render::render_mode_bar(
+            &mut bar_buffer,
+            Rect::new(mode_bar_area.x, 0, bar_width, 1),
+            self.mode,
+            self.copy_mode.as_ref(),
+            self.endpoint_error.as_deref(),
+            update_available,
+            &self.config.keybinds,
+            &self.config.palette,
+        ) else {
+            return;
+        };
+        let bar = Rect::new(rendered.x, bar_y, rendered.width, 1);
+        if bar == layout.tab_bar {
+            self.hits.tabs.clear();
+            self.hits.new_tab = Rect::default();
+            self.hits.tab_scroll_left = Rect::default();
+            self.hits.tab_scroll_right = Rect::default();
+        }
+        let bar_frame = FrameData::from_ratatui_buffer_with_hyperlinks(&bar_buffer, None, &[]);
+        let start = usize::from(bar.x);
+        let bar_cells = &bar_frame.cells[start..start + usize::from(bar.width)];
+        restore_mode_bar(frame, Some(bar), Some(bar_cells));
+        occlusion.cover(bar);
+    }
+
     fn compose_unavailable(&mut self, cols: u16, rows: u16) -> FrameData {
         let layout = self.layout(cols, rows);
         let mut buffer = Buffer::empty(Rect::new(0, 0, cols, rows));
@@ -35,70 +139,50 @@ impl ClientShellState {
         } else {
             Rect::new(0, 1, cols, rows.saturating_sub(2))
         };
-        let valid_navigation_target = self.mode == ClientShellMode::Navigate
-            && self
-                .navigate_workspace_id
-                .as_ref()
-                .is_some_and(|target| self.navigation_target_valid(target));
-        let pending_workspace_highlight =
-            self.pending_workspace_highlight.as_ref().filter(|pending| {
-                self.mode != ClientShellMode::Navigate
-                    && pending.target.endpoint_id == self.active_endpoint_id
-                    && self.navigation_target_valid(&pending.target)
-            });
-        // A resize invalidates pane geometry, not the healthy Local workspace chrome.
-        let local_snapshot = self.snapshot.as_deref().filter(|_| {
-            self.endpoints.len() == 1
-                && !self.sidebar_collapsed
-                && layout.sidebar.width > 0
-                && self.endpoint_status(&self.active_endpoint_id)
-                    == Some(ClientEndpointStatus::Online)
-        });
-        let mut render_state = render::ShellRenderState {
-            machine_diagnostics: &self.machine_diagnostics,
-            endpoints: &self.endpoints,
-            active_endpoint_id: &self.active_endpoint_id,
-            collapsed_endpoints: &self.collapsed_endpoints,
-            collapsed_groups: &self.collapsed_groups,
-            remote_collapsed_groups: &self.remote_collapsed_groups,
-            workspace_scroll: &mut self.workspace_scroll,
-            agent_scroll: &mut self.agent_scroll,
-            tab_scroll: &mut self.tab_scroll,
-            reveal_focused_workspace: &mut self.reveal_focused_workspace,
-            reveal_focused_tab: &mut self.reveal_focused_tab,
-            sidebar_collapsed: false,
-            sidebar_section_split: self.sidebar_section_split,
+        let (_, selected_workspace) = self.resolve_workspace_selection();
+        // A resize or sidebar collapse invalidates pane geometry, not an online endpoint's
+        // workspace chrome.
+        let active_endpoint_healthy = self.snapshot.is_some()
+            && self.endpoint_status(&self.active_endpoint_id) == Some(ClientEndpointStatus::Online);
+        let show_spaces_section = self.show_spaces_section();
+        let collapsed_rail = self.sidebar_collapsed && layout.sidebar.width > 0;
+        let mut render_state = shell_render_state!(
+            self,
+            sidebar_collapsed: collapsed_rail,
+            show_spaces_section: show_spaces_section,
+            selected_workspace_id: selected_workspace.as_ref(),
             tab_drag_insert_index: None,
-            selected_workspace_id: self
-                .navigate_workspace_id
-                .as_ref()
-                .filter(|_| valid_navigation_target)
-                .or_else(|| pending_workspace_highlight.map(|pending| &pending.target)),
-            reveal_navigation_workspace: &mut self.reveal_navigation_workspace,
             dragged_workspace_id: None,
             workspace_drop_indicator_row: None,
-        };
-        if let Some(snapshot) = local_snapshot {
-            render::render_sidebar(
-                &mut buffer,
-                sidebar,
-                snapshot,
-                &self.config,
-                &mut render_state,
-                &mut self.hits,
-            );
-        } else {
-            super::endpoint_sidebar::render_expanded(
+        );
+        if layout.sidebar.width > 0 {
+            render::render_sidebar_panel(
                 &mut buffer,
                 sidebar,
                 self.snapshot.as_deref(),
+                active_endpoint_healthy && self.endpoints.len() == 1,
                 &self.config,
                 &mut render_state,
+                render::SidebarChrome::DESKTOP,
+                &mut self.hits,
+            );
+        } else if !layout.mobile_header.is_empty()
+            || self.mode == ClientShellMode::Navigate
+            || (self.endpoints.len() > 1 && !active_endpoint_healthy)
+        {
+            render::render_sidebar_panel(
+                &mut buffer,
+                sidebar,
+                self.snapshot.as_deref(),
+                active_endpoint_healthy && self.endpoints.len() == 1,
+                &self.config,
+                &mut render_state,
+                render::SidebarChrome::FULL_SCREEN_FALLBACK,
                 &mut self.hits,
             );
         }
         if !self.config.mouse_capture {
-            self.hits = ShellHitMap::default();
+            render::clear_non_capture_hits(&mut self.hits);
         }
         let message = self.endpoint_error.clone().unwrap_or_else(|| {
             let status = self
@@ -115,7 +199,7 @@ impl ClientShellState {
         } else {
             Rect::new(0, 0, cols, 1)
         };
-        if local_snapshot.is_none() || self.endpoint_error.is_some() {
+        if !active_endpoint_healthy || self.endpoint_error.is_some() {
             render::put_text(
                 &mut buffer,
                 message_area.x,
@@ -125,16 +209,6 @@ impl ClientShellState {
                 Style::default().fg(self.config.palette.overlay0),
             );
         }
-        render::render_mode_bar(
-            &mut buffer,
-            Rect::new(0, 0, cols, rows),
-            self.mode,
-            None,
-            self.endpoint_error.as_deref(),
-            false,
-            &self.config.keybinds,
-            &self.config.palette,
-        );
         if let Some(notice) = &self.visible_endpoint_notice {
             self.hits.notification_toast = endpoint_notices::render_notice(
                 &mut buffer,
@@ -144,7 +218,137 @@ impl ClientShellState {
                 &self.config.palette,
             );
         }
-        FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[])
+        let mut cursor = None;
+        let mut overlay_rendered = false;
+        if let Some(overlay_cursor) = self.render_active_overlay(&mut buffer, None) {
+            cursor = overlay_cursor;
+            overlay_rendered = true;
+            self.clamp_overlay_scroll();
+        }
+        if !overlay_rendered {
+            let mode_bar_area = if layout.sidebar.width > 0 {
+                Rect::new(layout.pane_surface.x, 0, layout.pane_surface.width, rows)
+            } else {
+                Rect::new(0, 0, cols, rows)
+            };
+            render::render_mode_bar(
+                &mut buffer,
+                mode_bar_area,
+                self.mode,
+                None,
+                self.endpoint_error.as_deref(),
+                false,
+                &self.config.keybinds,
+                &self.config.palette,
+            );
+        }
+        FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, cursor, &[])
+    }
+
+    pub(super) fn show_spaces_section(&self) -> bool {
+        let active_endpoint_unavailable = self.snapshot.is_none()
+            || self.endpoint_status(&self.active_endpoint_id) != Some(ClientEndpointStatus::Online);
+        self.config.sidebar_show_spaces
+            || self.mobile_layout_active()
+            || self.mode == ClientShellMode::Navigate
+            || (active_endpoint_unavailable && self.endpoints.len() > 1)
+    }
+
+    fn render_active_overlay(
+        &mut self,
+        buffer: &mut Buffer,
+        occlusion: Option<&mut crate::kitty_graphics::surface::Occlusion>,
+    ) -> Option<Option<crate::protocol::CursorState>> {
+        let overlay = self.active_overlay()?;
+        match overlay {
+            ClientShellOverlay::ContextMenu(menu) => {
+                let rendered = render::render_context_menu(buffer, menu, &self.config.palette)?;
+                if let Some(occlusion) = occlusion {
+                    occlusion.cover(rendered.area);
+                }
+                self.hits.notification_toast = Rect::default();
+                self.hits.context_menu_rows = rendered.menu_rows;
+                Some(None)
+            }
+            ClientShellOverlay::GlobalMenu(menu) => {
+                let rendered = render::render_global_menu(
+                    buffer,
+                    self.hits.global_launcher,
+                    menu,
+                    self.snapshot.as_deref(),
+                    &self.config.palette,
+                )?;
+                if let Some(occlusion) = occlusion {
+                    occlusion.cover(rendered.area);
+                }
+                self.hits.notification_toast = Rect::default();
+                self.hits.global_menu_rows = rendered.menu_rows;
+                Some(None)
+            }
+            _ => {
+                let rendered = render::render_client_overlay(
+                    buffer,
+                    overlay,
+                    self.snapshot.as_deref(),
+                    &self.endpoints,
+                    &self.active_endpoint_id,
+                    &self.config.keybinds,
+                    &self.config.palette,
+                )?;
+                if let Some(occlusion) = occlusion {
+                    occlusion.cover(rendered.area);
+                }
+                self.hits.notification_toast = Rect::default();
+                Some(self.apply_overlay_hits(rendered))
+            }
+        }
+    }
+
+    fn apply_overlay_hits(
+        &mut self,
+        rendered: render::OverlayRender,
+    ) -> Option<crate::protocol::CursorState> {
+        self.hits.overlay_primary = rendered.primary;
+        self.hits.overlay_clear = rendered.clear;
+        self.hits.overlay_cancel = rendered.cancel;
+        self.hits.navigator_popup = rendered.navigator_popup;
+        self.hits.navigator_search = rendered.navigator_search;
+        self.hits.navigator_rows = rendered.navigator_rows;
+        self.hits.navigator_scrollbar = rendered.navigator_scrollbar;
+        self.hits.navigator_scroll_metrics = rendered.navigator_scroll_metrics;
+        self.hits.worktree_search = rendered.worktree_search;
+        self.hits.worktree_rows = rendered.worktree_rows;
+        self.hits.help_popup = rendered.help_popup;
+        self.hits.help_scrollbar = rendered.help_scrollbar;
+        self.hits.help_scroll_metrics = rendered.help_scroll_metrics;
+        self.hits.help_max_scroll = rendered.help_max_scroll;
+        self.hits.settings_popup = rendered.settings_popup;
+        self.hits.settings_tabs = rendered.settings_tabs;
+        self.hits.settings_choices = rendered.settings_choices;
+        self.hits.product_announcement_scrollbar = rendered.product_announcement_scrollbar;
+        self.hits.product_announcement_scroll_metrics =
+            rendered.product_announcement_scroll_metrics;
+        self.hits.product_announcement_max_scroll = rendered.product_announcement_max_scroll;
+        self.hits.release_notes_scrollbar = rendered.release_notes_scrollbar;
+        self.hits.release_notes_scroll_metrics = rendered.release_notes_scroll_metrics;
+        self.hits.release_notes_max_scroll = rendered.release_notes_max_scroll;
+        rendered.cursor
+    }
+
+    fn clamp_overlay_scroll(&mut self) {
+        if let Some(ClientShellOverlay::Help(help)) = self.overlay.as_mut() {
+            help.scroll = help.scroll.min(self.hits.help_max_scroll);
+        }
+        if let Some(ClientShellOverlay::ProductAnnouncement(announcement)) = self.overlay.as_mut() {
+            announcement.scroll = announcement
+                .scroll
+                .min(u16::try_from(self.hits.product_announcement_max_scroll).unwrap_or(u16::MAX));
+        }
+        if let Some(ClientShellOverlay::ReleaseNotes(notes)) = self.overlay.as_mut() {
+            notes.scroll = notes
+                .scroll
+                .min(u16::try_from(self.hits.release_notes_max_scroll).unwrap_or(u16::MAX));
+        }
     }
 
     pub(crate) fn compose(
@@ -159,21 +363,14 @@ impl ClientShellState {
             self.reveal_mobile_workspace = true;
         }
         self.last_composed_size = Some((cols, rows));
-        let valid_navigation_target = self.mode == ClientShellMode::Navigate
-            && self
-                .navigate_workspace_id
-                .as_ref()
-                .is_some_and(|target| self.navigation_target_valid(target));
-        let pending_workspace_highlight =
-            self.pending_workspace_highlight.as_ref().filter(|pending| {
-                self.mode != ClientShellMode::Navigate
-                    && pending.target.endpoint_id == self.active_endpoint_id
-                    && self.navigation_target_valid(&pending.target)
-            });
+        self.clear_spaces_drag_state_if_hidden();
         if self.snapshot.is_none() || self.pane_surface.is_none() {
             return Some(self.compose_unavailable(cols, rows).into());
         }
+        let (valid_navigation_target, selected_workspace) = self.resolve_workspace_selection();
+        let show_spaces_section = self.show_spaces_section();
         let snapshot = self.snapshot.as_deref()?;
+        let update_available = snapshot.update_available.is_some();
         // Do not compose a retained surface while waiting for its matching snapshot or
         // connection generation.
         if self.pending_pane_surface.is_some()
@@ -210,30 +407,15 @@ impl ClientShellState {
             layout,
             snapshot,
             &self.config,
-            render::ShellRenderState {
-                machine_diagnostics: &self.machine_diagnostics,
-                endpoints: &self.endpoints,
-                active_endpoint_id: &self.active_endpoint_id,
-                collapsed_endpoints: &self.collapsed_endpoints,
-                collapsed_groups: &self.collapsed_groups,
-                remote_collapsed_groups: &self.remote_collapsed_groups,
-                workspace_scroll: &mut self.workspace_scroll,
-                agent_scroll: &mut self.agent_scroll,
-                tab_scroll: &mut self.tab_scroll,
-                reveal_focused_workspace: &mut self.reveal_focused_workspace,
-                reveal_focused_tab: &mut self.reveal_focused_tab,
+            shell_render_state!(
+                self,
                 sidebar_collapsed: self.sidebar_collapsed,
-                sidebar_section_split: self.sidebar_section_split,
-                tab_drag_insert_index,
-                selected_workspace_id: self
-                    .navigate_workspace_id
-                    .as_ref()
-                    .filter(|_| valid_navigation_target)
-                    .or_else(|| pending_workspace_highlight.map(|pending| &pending.target)),
-                reveal_navigation_workspace: &mut self.reveal_navigation_workspace,
-                dragged_workspace_id,
-                workspace_drop_indicator_row,
-            },
+                show_spaces_section: show_spaces_section,
+                selected_workspace_id: selected_workspace.as_ref(),
+                tab_drag_insert_index: tab_drag_insert_index,
+                dragged_workspace_id: dragged_workspace_id,
+                workspace_drop_indicator_row: workspace_drop_indicator_row,
+            ),
         );
         self.hits.panes = surface
             .panes
@@ -318,33 +500,8 @@ impl ClientShellState {
         let mobile_navigate_panel = !layout.mobile_header.is_empty()
             && self.mode == ClientShellMode::Navigate
             && self.endpoint_error.is_none();
-        let mode_bar = if mobile_navigate_panel || self.overlay.is_some() {
-            None
-        } else {
-            render::render_mode_bar(
-                &mut buffer,
-                mode_bar_area,
-                self.mode,
-                self.copy_mode.as_ref(),
-                self.endpoint_error.as_deref(),
-                snapshot.update_available.is_some(),
-                &self.config.keybinds,
-                &self.config.palette,
-            )
-        };
-        if mode_bar == Some(layout.tab_bar) {
-            self.hits.tabs.clear();
-            self.hits.new_tab = Rect::default();
-            self.hits.tab_scroll_left = Rect::default();
-            self.hits.tab_scroll_right = Rect::default();
-        }
         let mut frame = FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[]);
-        let mode_bar_cells = mode_bar.map(|bar| {
-            let start = usize::from(bar.y) * usize::from(frame.width) + usize::from(bar.x);
-            frame.cells[start..start + usize::from(bar.width)].to_vec()
-        });
         blit_pane_surface(&mut frame, &surface.frame, layout.pane_surface);
-        restore_mode_bar(&mut frame, mode_bar, mode_bar_cells.as_deref());
         let mut occlusion = crate::kitty_graphics::surface::Occlusion::default();
         let has_selection = self
             .selection
@@ -450,7 +607,6 @@ impl ClientShellState {
                 }
             }
         }
-        restore_mode_bar(&mut frame, mode_bar, mode_bar_cells.as_deref());
         self.hits.notification_toast = Rect::default();
         let has_config_diagnostic = self.config_diagnostic.is_some();
         let active_lifecycle = self
@@ -594,10 +750,12 @@ impl ClientShellState {
                 });
             }
         }
+        let mut mobile_switcher_rendered = false;
         if !layout.mobile_header.is_empty()
             && self.mode == ClientShellMode::Navigate
-            && self.overlay.is_none()
+            && self.active_overlay().is_none()
         {
+            mobile_switcher_rendered = true;
             let mut composed = frame.to_ratatui_buffer()?;
             occlusion.cover(composed.area);
             super::mobile::render_mobile_switcher(
@@ -638,81 +796,23 @@ impl ClientShellState {
             self.hits.pane_splits.clear();
             self.hits.popup = None;
         }
-        restore_mode_bar(&mut frame, mode_bar, mode_bar_cells.as_deref());
-        if let Some(bar) = mode_bar {
-            occlusion.cover(bar);
-        }
-        if let Some(overlay) = self.overlay.as_ref() {
+        let mut overlay_rendered = false;
+        if self.active_overlay().is_some() {
             let mut composed = frame.to_ratatui_buffer()?;
-            let cursor = if let ClientShellOverlay::ContextMenu(menu) = overlay {
-                let rendered =
-                    render::render_context_menu(&mut composed, menu, &self.config.palette)?;
-                occlusion.cover(rendered.area);
-                self.hits.context_menu_rows = rendered.menu_rows;
-                None
-            } else if let ClientShellOverlay::GlobalMenu(menu) = overlay {
-                let rendered = render::render_global_menu(
-                    &mut composed,
-                    self.hits.global_launcher,
-                    menu,
-                    snapshot,
-                    &self.config.palette,
-                )?;
-                occlusion.cover(rendered.area);
-                self.hits.global_menu_rows = rendered.menu_rows;
-                None
-            } else {
-                let rendered = render::render_client_overlay(
-                    &mut composed,
-                    overlay,
-                    snapshot,
-                    &self.endpoints,
-                    &self.active_endpoint_id,
-                    &self.config.keybinds,
-                    &self.config.palette,
-                )?;
-                occlusion.cover(rendered.area);
-                self.hits.overlay_primary = rendered.primary;
-                self.hits.overlay_clear = rendered.clear;
-                self.hits.overlay_cancel = rendered.cancel;
-                self.hits.navigator_popup = rendered.navigator_popup;
-                self.hits.navigator_search = rendered.navigator_search;
-                self.hits.navigator_rows = rendered.navigator_rows;
-                self.hits.navigator_scrollbar = rendered.navigator_scrollbar;
-                self.hits.navigator_scroll_metrics = rendered.navigator_scroll_metrics;
-                self.hits.worktree_search = rendered.worktree_search;
-                self.hits.worktree_rows = rendered.worktree_rows;
-                self.hits.help_popup = rendered.help_popup;
-                self.hits.help_scrollbar = rendered.help_scrollbar;
-                self.hits.help_scroll_metrics = rendered.help_scroll_metrics;
-                self.hits.help_max_scroll = rendered.help_max_scroll;
-                self.hits.settings_popup = rendered.settings_popup;
-                self.hits.settings_tabs = rendered.settings_tabs;
-                self.hits.settings_choices = rendered.settings_choices;
-                self.hits.product_announcement_scrollbar = rendered.product_announcement_scrollbar;
-                self.hits.product_announcement_scroll_metrics =
-                    rendered.product_announcement_scroll_metrics;
-                self.hits.product_announcement_max_scroll =
-                    rendered.product_announcement_max_scroll;
-                self.hits.release_notes_scrollbar = rendered.release_notes_scrollbar;
-                self.hits.release_notes_scroll_metrics = rendered.release_notes_scroll_metrics;
-                self.hits.release_notes_max_scroll = rendered.release_notes_max_scroll;
-                rendered.cursor
-            };
-            frame.replace_from_ratatui_buffer_preserving_effects(&composed, cursor);
+            if let Some(cursor) = self.render_active_overlay(&mut composed, Some(&mut occlusion)) {
+                frame.replace_from_ratatui_buffer_preserving_effects(&composed, cursor);
+                overlay_rendered = true;
+                self.clamp_overlay_scroll();
+            }
         }
-        if let Some(ClientShellOverlay::Help(help)) = self.overlay.as_mut() {
-            help.scroll = help.scroll.min(self.hits.help_max_scroll);
-        }
-        if let Some(ClientShellOverlay::ProductAnnouncement(announcement)) = self.overlay.as_mut() {
-            announcement.scroll = announcement
-                .scroll
-                .min(u16::try_from(self.hits.product_announcement_max_scroll).unwrap_or(u16::MAX));
-        }
-        if let Some(ClientShellOverlay::ReleaseNotes(notes)) = self.overlay.as_mut() {
-            notes.scroll = notes
-                .scroll
-                .min(u16::try_from(self.hits.release_notes_max_scroll).unwrap_or(u16::MAX));
+        if !(overlay_rendered || mobile_navigate_panel && mobile_switcher_rendered) {
+            self.apply_mode_bar_to_frame(
+                &mut frame,
+                layout,
+                mode_bar_area,
+                update_available,
+                &mut occlusion,
+            );
         }
         if self.endpoint_status(&self.active_endpoint_id) != Some(ClientEndpointStatus::Online) {
             frame.cursor = None;

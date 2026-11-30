@@ -88,10 +88,13 @@ pub(crate) fn close_button_rect(area: Rect) -> Rect {
 }
 
 pub(crate) fn continue_button_rect(area: Rect) -> Rect {
+    if area.is_empty() {
+        return Rect::default();
+    }
     Rect::new(
         area.x,
         area.y,
-        action_button_width(Some("↵"), "continue"),
+        action_button_width(Some("↵"), "continue").min(area.width),
         1,
     )
 }

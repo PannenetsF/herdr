@@ -18,6 +18,7 @@ pub(crate) struct ClientShellConfig {
     pub(super) sidebar_max_width: u16,
     pub(super) sidebar_start_collapsed: bool,
     pub(super) sidebar_collapsed_mode: SidebarCollapsedModeConfig,
+    pub(super) sidebar_show_spaces: bool,
     pub(super) mobile_width_threshold: u16,
     pub(super) tab_bar_position: TabBarPositionConfig,
     pub(super) hide_tab_bar_when_single_tab: bool,
@@ -108,6 +109,7 @@ pub(super) struct ShellHitMap {
     pub(super) tab_scroll_left: Rect,
     pub(super) tab_scroll_right: Rect,
     pub(super) mobile_switch: Rect,
+    pub(super) mobile_switcher_active: bool,
     pub(super) mobile_close: Rect,
     pub(super) mobile_targets: Vec<(Rect, ClientMobileTarget)>,
     pub(super) mobile_max_scroll: usize,
@@ -376,7 +378,7 @@ pub(super) struct ClientHelpOverlay {
     pub(super) scroll: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct ClientGlobalMenuOverlay {
     pub(super) highlighted: usize,
 }
@@ -528,7 +530,7 @@ pub(super) enum ClientContextMenuAction {
     ClosePane,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum ClientContextMenuTarget {
     Workspace {
         workspace_id: String,
@@ -551,7 +553,7 @@ pub(super) enum ClientContextMenuTarget {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct ClientContextMenuOverlay {
     pub(super) target: ClientContextMenuTarget,
     pub(super) x: u16,
@@ -1132,7 +1134,7 @@ impl ClientShellState {
     }
 
     pub(super) fn resume_mobile_switcher_if_ready(&mut self) -> bool {
-        if !self.mobile_switcher_suspended || self.overlay.is_some() {
+        if !self.mobile_switcher_suspended || self.active_overlay().is_some() {
             return false;
         }
         self.mobile_switcher_suspended = false;
@@ -1153,6 +1155,57 @@ impl ClientShellState {
     pub(super) fn mobile_layout_active(&self) -> bool {
         self.last_composed_size
             .is_some_and(|(cols, rows)| !self.layout(cols, rows).mobile_header.is_empty())
+    }
+
+    pub(in crate::client::shell) fn overlay_is_snapshot_gated(
+        overlay: &ClientShellOverlay,
+    ) -> bool {
+        matches!(
+            overlay,
+            ClientShellOverlay::Onboarding
+                | ClientShellOverlay::ProductAnnouncement(_)
+                | ClientShellOverlay::ReleaseNotes(_)
+        )
+    }
+
+    pub(super) fn active_overlay(&self) -> Option<&ClientShellOverlay> {
+        self.overlay.as_ref().filter(|overlay| {
+            (self.snapshot.is_some() || !Self::overlay_is_snapshot_gated(overlay))
+                && self.last_composed_size.is_none_or(|(cols, rows)| {
+                    render::overlay_fits_area(
+                        overlay,
+                        Rect::new(0, 0, cols, rows),
+                        &self.config.keybinds,
+                    )
+                })
+        })
+    }
+
+    pub(super) fn clear_spaces_drag_state_if_hidden(&mut self) {
+        if self.show_spaces_section() {
+            return;
+        }
+        self.workspace_press = None;
+        if matches!(
+            self.chrome_drag,
+            Some(
+                ClientChromeDrag::SidebarSection
+                    | ClientChromeDrag::Workspace { .. }
+                    | ClientChromeDrag::WorkspaceScrollbar { .. }
+            )
+        ) {
+            self.chrome_drag = None;
+        }
+    }
+
+    pub(super) fn toggle_sidebar(&mut self, outcome: &mut ClientShellInput) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.sidebar_collapsed_manual = true;
+        self.reveal_navigation_workspace = true;
+        self.invalidate_pane_surface();
+        outcome.repaint = true;
+        outcome.resize = true;
+        self.persist_chrome_preferences(outcome);
     }
 
     pub(super) fn collapsed_groups_for_endpoint(
@@ -1407,6 +1460,7 @@ impl ClientShellState {
                 )
             {
                 self.mode = ClientShellMode::Terminal;
+                self.clear_spaces_drag_state_if_hidden();
             }
         }
         let tab_layout_changed = self.snapshot.as_deref().is_none_or(|current| {
@@ -1531,7 +1585,11 @@ impl ClientShellState {
         self.pane_scroll_targets
             .retain(|pane_id, _| pane_exists(pane_id));
 
-        if !self.config.startup_onboarding {
+        if self.config.startup_onboarding {
+            if self.overlay.is_none() {
+                self.overlay = Some(ClientShellOverlay::Onboarding);
+            }
+        } else {
             match snapshot.product_announcement.as_ref() {
                 Some(announcement) => {
                     let key = (announcement.version.clone(), announcement.id.clone());

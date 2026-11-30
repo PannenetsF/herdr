@@ -480,14 +480,36 @@ fn foreign_preview_survives_local_updates_and_rejects_stale_enter() {
 
 #[test]
 fn navigation_uses_displayed_group_order_when_local_is_unavailable() {
-    for cols in [100, 44] {
+    use crate::config::SidebarCollapsedModeConfig;
+
+    for (cols, collapsed_mode, expected_order, expected_enter) in [
+        (
+            100,
+            SidebarCollapsedModeConfig::Compact,
+            ["ws_1", "ws_2", "ws_3"],
+            "ws_3",
+        ),
+        (
+            100,
+            SidebarCollapsedModeConfig::Hidden,
+            ["ws_1", "ws_3", "ws_2"],
+            "ws_2",
+        ),
+        (
+            44,
+            SidebarCollapsedModeConfig::Compact,
+            ["ws_1", "ws_3", "ws_2"],
+            "ws_2",
+        ),
+    ] {
         let (mut state, remote) = navigation_state(grouped_workspaces());
+        state.config.sidebar_collapsed_mode = collapsed_mode;
         state.set_endpoint_status(&ClientEndpointId::Local, ClientEndpointStatus::Reconnecting);
         state.select_unavailable_local();
         state.sidebar_collapsed = true;
         state.compose(cols, 18).unwrap();
         enter_navigation(&mut state);
-        for id in ["ws_1", "ws_3", "ws_2"] {
+        for id in expected_order {
             preview_key(&mut state, b"\x1b[B");
             assert_selected(&state, &remote, id);
             state.compose(cols, 18).unwrap();
@@ -497,7 +519,7 @@ fn navigation_uses_displayed_group_order_when_local_is_unavailable() {
         assert!(
             matches!(enter.actions.as_slice(), [ClientShellAction::ActivateEndpoint {
             endpoint_id, target: Some(ClientEndpointFocusTarget::Workspace(id)),
-        }] if endpoint_id == &remote && id == "ws_2")
+        }] if endpoint_id == &remote && id == expected_enter)
         );
     }
 }

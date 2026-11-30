@@ -15,222 +15,216 @@ fn collapsed_groups_for_endpoint<'a>(
 pub(super) fn render_collapsed(
     buffer: &mut Buffer,
     area: Rect,
+    active_snapshot: Option<&ClientShellSnapshot>,
     config: &ClientShellConfig,
     state: &mut ShellRenderState<'_>,
     hits: &mut ShellHitMap,
 ) {
     let palette = &config.palette;
-    super::render::render_sidebar_background(buffer, area, palette);
-    let (workspace_area, divider_y, detail_area) = super::sidebar::collapsed_sidebar_sections(area);
-    let mut total_rows = 0usize;
-    let mut selected_row = None;
-    let reveal = std::mem::take(state.reveal_navigation_workspace);
-    for endpoint in state.endpoints {
-        total_rows += 1;
-        if state.collapsed_endpoints.contains(&endpoint.endpoint_id) {
-            continue;
-        }
-        if let Some(snapshot) = endpoint.snapshot.as_deref() {
-            if reveal {
-                if let Some(target) = state
-                    .selected_workspace_id
-                    .filter(|target| target.endpoint_id == endpoint.endpoint_id)
-                {
-                    selected_row = snapshot
-                        .workspaces
-                        .iter()
-                        .position(|workspace| workspace.workspace_id == target.workspace_id)
-                        .map(|index| total_rows + index);
+    let endpoints = state.endpoints;
+    let active_endpoint_id = state.active_endpoint_id;
+    let collapsed_endpoints = state.collapsed_endpoints;
+    let machine_diagnostics = state.machine_diagnostics;
+    let selected_workspace_id = state.selected_workspace_id;
+    let show_spaces_section = state.show_spaces_section;
+    let workspace_scroll = &mut *state.workspace_scroll;
+    let reveal_navigation_workspace = &mut *state.reveal_navigation_workspace;
+    super::sidebar::render_collapsed_sidebar_shell(
+        buffer,
+        area,
+        show_spaces_section,
+        active_snapshot.is_some_and(super::global_menu::global_menu_attention),
+        palette,
+        hits,
+        |buffer, workspace_area, hits| {
+            let mut total_rows = 0usize;
+            let mut selected_row = None;
+            let reveal = std::mem::take(reveal_navigation_workspace);
+            for endpoint in endpoints {
+                total_rows += 1;
+                if collapsed_endpoints.contains(&endpoint.endpoint_id) {
+                    continue;
+                }
+                if let Some(snapshot) = endpoint.snapshot.as_deref() {
+                    if reveal {
+                        if let Some(target) = selected_workspace_id
+                            .filter(|target| target.endpoint_id == endpoint.endpoint_id)
+                        {
+                            selected_row = snapshot
+                                .workspaces
+                                .iter()
+                                .position(|workspace| workspace.workspace_id == target.workspace_id)
+                                .map(|index| total_rows + index);
+                        }
+                    }
+                    total_rows += snapshot.workspaces.len();
                 }
             }
-            total_rows += snapshot.workspaces.len();
-        }
-    }
-    let height = usize::from(workspace_area.height);
-    let max_scroll = total_rows.saturating_sub(height);
-    *state.workspace_scroll = (*state.workspace_scroll).min(max_scroll);
-    if let Some(row) = selected_row {
-        if row < *state.workspace_scroll {
-            *state.workspace_scroll = row;
-        } else if row >= state.workspace_scroll.saturating_add(height) {
-            *state.workspace_scroll = row.saturating_add(1).saturating_sub(height).min(max_scroll);
-        }
-    }
-    hits.workspace_max_scroll = max_scroll;
-    let mut skip = *state.workspace_scroll;
-    let mut y = workspace_area.y;
-    for (index, endpoint) in state.endpoints.iter().enumerate() {
-        if y >= workspace_area.bottom() {
-            break;
-        }
-        let rect = Rect::new(workspace_area.x, y, workspace_area.width, 1);
-        let active = &endpoint.endpoint_id == state.active_endpoint_id;
-        let collapsed = state.collapsed_endpoints.contains(&endpoint.endpoint_id);
-        if skip > 0 {
-            skip -= 1;
-        } else {
-            if active && collapsed {
-                buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
+            let height = usize::from(workspace_area.height);
+            let max_scroll = total_rows.saturating_sub(height);
+            *workspace_scroll = (*workspace_scroll).min(max_scroll);
+            if let Some(row) = selected_row {
+                if row < *workspace_scroll {
+                    *workspace_scroll = row;
+                } else if row >= workspace_scroll.saturating_add(height) {
+                    *workspace_scroll =
+                        row.saturating_add(1).saturating_sub(height).min(max_scroll);
+                }
             }
-            let label = if endpoint.endpoint_id.is_local() {
-                "L".to_owned()
-            } else {
-                (index + 1).to_string()
-            };
-            let marker = if collapsed { "▸" } else { "▾" };
-            put_text(
-                buffer,
-                rect.x,
-                rect.y,
-                rect.width.saturating_sub(1),
-                &format!("{marker}{label}"),
-                Style::default().fg(if endpoint.status == ClientEndpointStatus::Online {
-                    palette.text
+            hits.workspace_max_scroll = max_scroll;
+            let mut skip = *workspace_scroll;
+            let mut y = workspace_area.y;
+            for (index, endpoint) in endpoints.iter().enumerate() {
+                if y >= workspace_area.bottom() {
+                    break;
+                }
+                let rect = Rect::new(workspace_area.x, y, workspace_area.width, 1);
+                let active = &endpoint.endpoint_id == active_endpoint_id;
+                let collapsed = collapsed_endpoints.contains(&endpoint.endpoint_id);
+                if skip > 0 {
+                    skip -= 1;
                 } else {
-                    palette.overlay0
-                }),
-            );
-            let mut status_badge = Rect::default();
-            if !endpoint.endpoint_id.is_local() {
-                let (glyph, _, color) = endpoint_status_presentation(endpoint.status, palette);
-                let width = display_width(glyph).min(rect.width);
-                status_badge = Rect::new(rect.right().saturating_sub(width), rect.y, width, 1);
-                put_right_text(
-                    buffer,
-                    rect,
-                    rect.y,
-                    glyph,
-                    state.machine_diagnostics.badge_style(
-                        endpoint,
-                        palette,
-                        Style::default().fg(color),
-                    ),
-                );
-            }
-            hits.machines.push(MachineHit {
-                rect,
-                status_badge,
-                collapse_toggle: Rect::new(rect.x, rect.y, u16::from(rect.width > 1), 1),
-                endpoint_id: endpoint.endpoint_id.clone(),
-            });
-            y = y.saturating_add(1);
-        }
-        if collapsed {
-            continue;
-        }
-        let Some(snapshot) = endpoint.snapshot.as_deref() else {
-            continue;
-        };
-        for workspace in &snapshot.workspaces {
-            if skip > 0 {
-                skip -= 1;
-                continue;
-            }
-            if y >= workspace_area.bottom() {
-                break;
-            }
-            let rect = Rect::new(workspace_area.x, y, workspace_area.width, 1);
-            let focused = active && workspace.focused;
-            let selected = state.selected_workspace_id.is_some_and(|target| {
-                target.matches(&endpoint.endpoint_id, &workspace.workspace_id)
-            });
-            let selection_background = if palette.selection_bg == ratatui::style::Color::Reset {
-                palette.active_row_bg
-            } else {
-                palette.selection_bg
-            };
-            if selected {
-                buffer.set_style(rect, Style::default().bg(selection_background));
-            } else if focused {
-                buffer.set_style(
-                    rect,
-                    Style::default().bg(super::sidebar::workspace_active_background(
-                        palette,
-                        state.selected_workspace_id.is_some(),
-                    )),
-                );
-            }
-            let stale = endpoint.status != ClientEndpointStatus::Online;
-            let number = format!(" {}", workspace.number);
-            let number_width = super::render::display_width(&number).min(rect.width);
-            let dim = if stale {
-                Modifier::DIM
-            } else {
-                Modifier::empty()
-            };
-            put_text(
-                buffer,
-                rect.x,
-                rect.y,
-                number_width,
-                &number,
-                Style::default()
-                    .fg(if focused && !stale {
-                        palette.text
+                    if active && collapsed {
+                        buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
+                    }
+                    let label = if endpoint.endpoint_id.is_local() {
+                        "L".to_owned()
                     } else {
-                        palette.overlay0
-                    })
-                    .add_modifier(dim),
-            );
-            put_text(
-                buffer,
-                rect.x.saturating_add(number_width),
-                rect.y,
-                rect.width.saturating_sub(number_width),
-                status_icon(workspace.agent_status, config.status_indicators),
-                Style::default()
-                    .fg(if stale {
-                        palette.overlay0
+                        (index + 1).to_string()
+                    };
+                    let marker = if collapsed { "▸" } else { "▾" };
+                    put_text(
+                        buffer,
+                        rect.x,
+                        rect.y,
+                        rect.width.saturating_sub(1),
+                        &format!("{marker}{label}"),
+                        Style::default().fg(if endpoint.status == ClientEndpointStatus::Online {
+                            palette.text
+                        } else {
+                            palette.overlay0
+                        }),
+                    );
+                    let mut status_badge = Rect::default();
+                    if !endpoint.endpoint_id.is_local() {
+                        let (glyph, _, color) =
+                            endpoint_status_presentation(endpoint.status, palette);
+                        let width = display_width(glyph).min(rect.width);
+                        status_badge =
+                            Rect::new(rect.right().saturating_sub(width), rect.y, width, 1);
+                        put_right_text(
+                            buffer,
+                            rect,
+                            rect.y,
+                            glyph,
+                            machine_diagnostics.badge_style(
+                                endpoint,
+                                palette,
+                                Style::default().fg(color),
+                            ),
+                        );
+                    }
+                    hits.machines.push(MachineHit {
+                        rect,
+                        status_badge,
+                        collapse_toggle: Rect::new(rect.x, rect.y, u16::from(rect.width > 1), 1),
+                        endpoint_id: endpoint.endpoint_id.clone(),
+                    });
+                    y = y.saturating_add(1);
+                }
+                if collapsed {
+                    continue;
+                }
+                let Some(snapshot) = endpoint.snapshot.as_deref() else {
+                    continue;
+                };
+                for workspace in &snapshot.workspaces {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    if y >= workspace_area.bottom() {
+                        break;
+                    }
+                    let rect = Rect::new(workspace_area.x, y, workspace_area.width, 1);
+                    let focused = active && workspace.focused;
+                    let selected = selected_workspace_id.is_some_and(|target| {
+                        target.matches(&endpoint.endpoint_id, &workspace.workspace_id)
+                    });
+                    let selection_background =
+                        if palette.selection_bg == ratatui::style::Color::Reset {
+                            palette.active_row_bg
+                        } else {
+                            palette.selection_bg
+                        };
+                    if selected {
+                        buffer.set_style(rect, Style::default().bg(selection_background));
+                    } else if focused {
+                        buffer.set_style(
+                            rect,
+                            Style::default().bg(super::sidebar::workspace_active_background(
+                                palette,
+                                selected_workspace_id.is_some(),
+                            )),
+                        );
+                    }
+                    let stale = endpoint.status != ClientEndpointStatus::Online;
+                    let number = format!(" {}", workspace.number);
+                    let number_width = super::render::display_width(&number).min(rect.width);
+                    let dim = if stale {
+                        Modifier::DIM
                     } else {
-                        status_color(workspace.agent_status, palette)
-                    })
-                    .add_modifier(dim),
+                        Modifier::empty()
+                    };
+                    put_text(
+                        buffer,
+                        rect.x,
+                        rect.y,
+                        number_width,
+                        &number,
+                        Style::default()
+                            .fg(if focused && !stale {
+                                palette.text
+                            } else {
+                                palette.overlay0
+                            })
+                            .add_modifier(dim),
+                    );
+                    put_text(
+                        buffer,
+                        rect.x.saturating_add(number_width),
+                        rect.y,
+                        rect.width.saturating_sub(number_width),
+                        status_icon(workspace.agent_status, config.status_indicators),
+                        Style::default()
+                            .fg(if stale {
+                                palette.overlay0
+                            } else {
+                                status_color(workspace.agent_status, palette)
+                            })
+                            .add_modifier(dim),
+                    );
+                    hits.workspaces.push(WorkspaceHit {
+                        rect,
+                        endpoint_id: endpoint.endpoint_id.clone(),
+                        workspace_id: workspace.workspace_id.clone(),
+                        indented: false,
+                        group_toggle: None,
+                    });
+                    y = y.saturating_add(1);
+                }
+            }
+        },
+        |buffer, detail_content, hits| {
+            super::endpoint_agents::render_collapsed(
+                buffer,
+                detail_content,
+                endpoints,
+                active_endpoint_id,
+                config,
+                hits,
             );
-            hits.workspaces.push(WorkspaceHit {
-                rect,
-                endpoint_id: endpoint.endpoint_id.clone(),
-                workspace_id: workspace.workspace_id.clone(),
-                indented: false,
-                group_toggle: None,
-            });
-            y = y.saturating_add(1);
-        }
-    }
-    if let Some(divider_y) = divider_y {
-        put_text(
-            buffer,
-            workspace_area.x,
-            divider_y,
-            workspace_area.width,
-            &"─".repeat(workspace_area.width as usize),
-            Style::default().fg(palette.surface_dim),
-        );
-    }
-    super::endpoint_agents::render_collapsed(
-        buffer,
-        detail_area,
-        state.endpoints,
-        state.active_endpoint_id,
-        config,
-        hits,
-    );
-    hits.sidebar_toggle = if area.is_empty() || workspace_area.width == 0 {
-        Rect::default()
-    } else {
-        Rect::new(
-            workspace_area.x + workspace_area.width / 2,
-            area.bottom().saturating_sub(1),
-            1,
-            1,
-        )
-    };
-    put_text(
-        buffer,
-        hits.sidebar_toggle.x,
-        hits.sidebar_toggle.y,
-        hits.sidebar_toggle.width,
-        "»",
-        Style::default().fg(palette.overlay0),
+        },
     );
 }
 
@@ -240,24 +234,61 @@ pub(super) fn render_expanded(
     active_snapshot: Option<&ClientShellSnapshot>,
     config: &ClientShellConfig,
     state: &mut ShellRenderState<'_>,
+    chrome: super::render::SidebarChrome,
     hits: &mut ShellHitMap,
 ) {
+    if area.is_empty() {
+        return;
+    }
     let palette = &config.palette;
-    super::render::render_sidebar_background(buffer, area, palette);
-    hits.sidebar_divider = if area.is_empty() {
-        Rect::default()
+    super::render::render_sidebar_background(buffer, area, palette, chrome.show_divider);
+    if chrome.show_divider {
+        hits.sidebar_divider = Rect::new(area.right().saturating_sub(1), area.y, 1, area.height);
+    }
+    if !state.show_spaces_section {
+        super::sidebar::render_agents_only_sidebar(
+            buffer,
+            area,
+            active_snapshot.is_some_and(super::global_menu::global_menu_attention),
+            config,
+            chrome,
+            hits,
+            |buffer, agent_area, hits| {
+                super::endpoint_agents::render_expanded(
+                    buffer,
+                    agent_area,
+                    active_snapshot.and_then(|snapshot| snapshot.agent_view_label.as_deref()),
+                    state.endpoints,
+                    state.active_endpoint_id,
+                    config,
+                    state.agent_scroll,
+                    hits,
+                    false,
+                    0,
+                );
+            },
+        );
+        return;
+    }
+    let (workspace_area, detail_area) = crate::ui::expanded_sidebar_sections(
+        area,
+        state.sidebar_section_split,
+        chrome.show_divider,
+    );
+    if chrome.show_divider {
+        hits.sidebar_section_divider =
+            crate::ui::sidebar_section_divider_rect(area, state.sidebar_section_split);
+    }
+    let header_width = if area.height == 1 && chrome.show_toggle {
+        workspace_area.width.saturating_sub(2)
     } else {
-        Rect::new(area.right().saturating_sub(1), area.y, 1, area.height)
+        workspace_area.width
     };
-    let (workspace_area, detail_area) =
-        crate::ui::expanded_sidebar_sections(area, state.sidebar_section_split);
-    hits.sidebar_section_divider =
-        crate::ui::sidebar_section_divider_rect(area, state.sidebar_section_split);
     put_text(
         buffer,
         workspace_area.x,
         workspace_area.y,
-        workspace_area.width,
+        header_width,
         " machines",
         Style::default()
             .fg(palette.overlay0)
@@ -350,39 +381,56 @@ pub(super) fn render_expanded(
         .collect::<Vec<_>>();
     let reveal_navigation = !body.is_empty() && std::mem::take(state.reveal_navigation_workspace);
     let reveal_focus = !body.is_empty() && std::mem::take(state.reveal_focused_workspace);
-    if reveal_navigation || reveal_focus {
-        let selected_row = rows.iter().position(|row| match row {
-            Row::Workspace { endpoint, entry } => {
-                let endpoint = &state.endpoints[*endpoint];
-                endpoint
-                    .snapshot
-                    .as_deref()
-                    .and_then(|snapshot| snapshot.workspaces.get(entry.index))
-                    .is_some_and(|workspace| {
-                        if reveal_navigation {
-                            state.selected_workspace_id.is_some_and(|target| {
-                                target.matches(&endpoint.endpoint_id, &workspace.workspace_id)
-                            })
-                        } else {
-                            &endpoint.endpoint_id == state.active_endpoint_id
-                                && active_snapshot.is_some_and(|snapshot| {
+    let selected_row = if reveal_navigation {
+        state.selected_workspace_id.and_then(|target| {
+            rows.iter().position(|row| match row {
+                Row::Workspace { endpoint, entry } => {
+                    let endpoint = &state.endpoints[*endpoint];
+                    endpoint
+                        .snapshot
+                        .as_deref()
+                        .and_then(|snapshot| snapshot.workspaces.get(entry.index))
+                        .is_some_and(|workspace| {
+                            target.matches(&endpoint.endpoint_id, &workspace.workspace_id)
+                        })
+                }
+                Row::Endpoint(_) => false,
+            })
+        })
+    } else {
+        None
+    }
+    .or_else(|| {
+        if reveal_focus {
+            rows.iter().position(|row| match row {
+                Row::Workspace { endpoint, entry } => {
+                    let endpoint = &state.endpoints[*endpoint];
+                    &endpoint.endpoint_id == state.active_endpoint_id
+                        && endpoint
+                            .snapshot
+                            .as_deref()
+                            .and_then(|snapshot| snapshot.workspaces.get(entry.index))
+                            .is_some_and(|workspace| {
+                                active_snapshot.is_some_and(|snapshot| {
                                     snapshot.focused_workspace_id.as_deref()
                                         == Some(workspace.workspace_id.as_str())
                                 })
-                        }
-                    })
-            }
-            Row::Endpoint(_) => false,
-        });
-        if let Some(selected_row) = selected_row {
-            *state.workspace_scroll = super::scroll::list_scroll_start_to_reveal(
-                &row_heights,
-                &gaps,
-                body.height,
-                *state.workspace_scroll,
-                selected_row,
-            );
+                            })
+                }
+                Row::Endpoint(_) => false,
+            })
+        } else {
+            None
         }
+    });
+    if let Some(selected_row) = selected_row {
+        *state.workspace_scroll = super::scroll::list_scroll_start_to_reveal(
+            &row_heights,
+            &gaps,
+            body.height,
+            *state.workspace_scroll,
+            selected_row,
+        );
     }
     let metrics = super::scroll::list_scroll_metrics(
         &row_heights,
@@ -516,43 +564,20 @@ pub(super) fn render_expanded(
         super::scroll::render_list_scrollbar(buffer, track, metrics, palette);
     }
 
-    let footer_y = workspace_area.bottom().saturating_sub(1);
-    if config.mouse_capture {
-        let label = format!(" new · {}", active_endpoint_label(state));
-        hits.new_workspace = Rect::new(
-            workspace_area.x,
-            footer_y,
-            display_width(&label).min(workspace_area.width),
-            u16::from(workspace_area.height > 0),
-        );
-        put_text(
-            buffer,
-            workspace_area.x,
-            footer_y,
-            workspace_area.width,
-            &label,
-            Style::default().fg(palette.overlay0),
-        );
-        let attention = active_snapshot.is_some_and(super::global_menu::global_menu_attention);
-        let width = if attention { 8 } else { 6 }.min(workspace_area.width);
-        hits.global_launcher = Rect::new(
-            workspace_area.right().saturating_sub(width),
-            footer_y,
-            width,
-            1,
-        );
-        put_right_text(
-            buffer,
-            workspace_area,
-            footer_y,
-            if attention { "● menu" } else { "menu" },
-            Style::default().fg(if attention {
-                palette.accent
-            } else {
-                palette.overlay0
-            }),
-        );
-    }
+    let new_label = format!(" new · {}", active_endpoint_label(state));
+    super::sidebar::render_expanded_sidebar_footer(
+        buffer,
+        workspace_area,
+        &new_label,
+        active_snapshot.is_some_and(super::global_menu::global_menu_attention),
+        config,
+        hits,
+    );
+    let agent_header_reserve = if detail_area.height == 2 && chrome.show_toggle {
+        2
+    } else {
+        0
+    };
     super::endpoint_agents::render_expanded(
         buffer,
         detail_area,
@@ -562,21 +587,10 @@ pub(super) fn render_expanded(
         config,
         state.agent_scroll,
         hits,
+        true,
+        agent_header_reserve,
     );
-    hits.sidebar_toggle = Rect::new(
-        area.right().saturating_sub(2),
-        area.bottom().saturating_sub(1),
-        u16::from(area.width > 1),
-        u16::from(area.height > 0),
-    );
-    put_text(
-        buffer,
-        hits.sidebar_toggle.x,
-        hits.sidebar_toggle.y,
-        hits.sidebar_toggle.width,
-        "«",
-        Style::default().fg(palette.overlay0),
-    );
+    super::sidebar::render_sidebar_collapse_toggle(buffer, area, chrome, palette, hits);
 }
 
 fn active_endpoint_label<'a>(state: &'a ShellRenderState<'_>) -> &'a str {

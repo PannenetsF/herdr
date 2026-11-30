@@ -946,6 +946,8 @@ pub struct UiConfig {
     pub sidebar_start_collapsed: bool,
     /// Collapsed sidebar presentation. Default: compact.
     pub sidebar_collapsed_mode: SidebarCollapsedModeConfig,
+    /// Show the spaces/machines section at the top of the desktop sidebar. Default: true.
+    pub sidebar_show_spaces: bool,
     /// Terminal width at or below which Herdr uses the mobile single-column layout. Default: 64.
     pub mobile_width_threshold: u16,
     /// Capture mouse input for Herdr's mouse UI. Default: true.
@@ -1204,6 +1206,7 @@ impl Default for UiConfig {
             sidebar_max_width: 36,
             sidebar_start_collapsed: false,
             sidebar_collapsed_mode: SidebarCollapsedModeConfig::Compact,
+            sidebar_show_spaces: true,
             mobile_width_threshold: DEFAULT_MOBILE_WIDTH_THRESHOLD,
             mouse_capture: true,
             copy_on_select: true,
@@ -1724,6 +1727,19 @@ sidebar_collapsed_mode = "hidden"
             config.ui.sidebar_collapsed_mode,
             SidebarCollapsedModeConfig::Hidden
         );
+    }
+
+    #[test]
+    fn sidebar_show_spaces_defaults_true_and_parses_false() {
+        let default_config = Config::default();
+        assert!(default_config.ui.sidebar_show_spaces);
+
+        let toml = r#"
+[ui]
+sidebar_show_spaces = false
+"#;
+        let config: Config = toml::from_str(toml).unwrap();
+        assert!(!config.ui.sidebar_show_spaces);
     }
 
     #[test]

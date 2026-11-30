@@ -47,8 +47,17 @@ fn sidebar_section_heights(total_height: u16, split_ratio: f32) -> (u16, u16) {
     )
 }
 
-pub(crate) fn expanded_sidebar_sections(area: Rect, split_ratio: f32) -> (Rect, Rect) {
-    let content = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
+pub(crate) fn expanded_sidebar_sections(
+    area: Rect,
+    split_ratio: f32,
+    reserve_divider: bool,
+) -> (Rect, Rect) {
+    let content = Rect::new(
+        area.x,
+        area.y,
+        area.width.saturating_sub(u16::from(reserve_divider)),
+        area.height,
+    );
     if content.is_empty() {
         return (Rect::default(), Rect::default());
     }

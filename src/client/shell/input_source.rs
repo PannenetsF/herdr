@@ -2,7 +2,7 @@ use super::*;
 
 impl ClientShellState {
     fn wants_ascii_input(&self) -> bool {
-        if let Some(overlay) = self.overlay.as_ref() {
+        if let Some(overlay) = self.active_overlay() {
             return matches!(
                 overlay,
                 ClientShellOverlay::ConfirmClose(_)

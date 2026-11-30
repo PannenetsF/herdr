@@ -119,7 +119,7 @@ impl ClientShellState {
         if !self.host_reports_all_keys
             || key.kind != KeyEventKind::Press
             || self.mode != ClientShellMode::Terminal
-            || self.overlay.is_some()
+            || self.active_overlay().is_some()
         {
             return None;
         }
@@ -248,14 +248,10 @@ impl ClientShellState {
                 }
                 RawInputEvent::Text(text) => {
                     let text = text.into_string();
-                    if matches!(
-                        self.overlay,
-                        Some(
-                            ClientShellOverlay::Onboarding
-                                | ClientShellOverlay::ProductAnnouncement(_)
-                                | ClientShellOverlay::ReleaseNotes(_)
-                        )
-                    ) {
+                    if self
+                        .active_overlay()
+                        .is_some_and(Self::overlay_is_snapshot_gated)
+                    {
                         self.reconcile_input_source();
                         continue;
                     }
@@ -272,7 +268,9 @@ impl ClientShellState {
                     } else if !self.popup_pending {
                         if self.insert_overlay_text(&text) {
                             outcome.repaint = true;
-                        } else if self.overlay.is_none() && self.mode == ClientShellMode::Terminal {
+                        } else if self.active_overlay().is_none()
+                            && self.mode == ClientShellMode::Terminal
+                        {
                             self.push_focused_pane_event(
                                 ClientPaneInputEvent::TextCommit(text),
                                 &mut outcome,
@@ -281,14 +279,10 @@ impl ClientShellState {
                     }
                 }
                 RawInputEvent::Paste(text) => {
-                    if matches!(
-                        self.overlay,
-                        Some(
-                            ClientShellOverlay::Onboarding
-                                | ClientShellOverlay::ProductAnnouncement(_)
-                                | ClientShellOverlay::ReleaseNotes(_)
-                        )
-                    ) {
+                    if self
+                        .active_overlay()
+                        .is_some_and(Self::overlay_is_snapshot_gated)
+                    {
                         self.reconcile_input_source();
                         continue;
                     }
@@ -305,7 +299,9 @@ impl ClientShellState {
                     } else if !self.popup_pending {
                         if self.insert_overlay_text(&text) {
                             outcome.repaint = true;
-                        } else if self.overlay.is_none() && self.mode == ClientShellMode::Terminal {
+                        } else if self.active_overlay().is_none()
+                            && self.mode == ClientShellMode::Terminal
+                        {
                             self.push_focused_pane_event(
                                 ClientPaneInputEvent::Paste(text),
                                 &mut outcome,
@@ -544,14 +540,14 @@ impl ClientShellState {
     pub(super) fn modal_paste_target_active(&self) -> bool {
         if self.popup_pending
             || self.popup_input_target().is_some()
-            || (self.overlay.is_none()
+            || (self.active_overlay().is_none()
                 && self.mode == ClientShellMode::Navigate
                 && self.workspace_preview_action_blocked())
         {
             return false;
         }
         if self.mode == ClientShellMode::Copy
-            && self.overlay.is_none()
+            && self.active_overlay().is_none()
             && self
                 .copy_mode
                 .as_ref()
@@ -560,7 +556,7 @@ impl ClientShellState {
             return true;
         }
         matches!(
-            self.overlay.as_ref(),
+            self.active_overlay(),
             Some(ClientShellOverlay::Rename(_))
                 | Some(ClientShellOverlay::WorktreeCreate(
                     ClientWorktreeCreateOverlay {
@@ -611,14 +607,10 @@ impl ClientShellState {
         {
             return None;
         }
-        if matches!(
-            self.overlay,
-            Some(
-                ClientShellOverlay::Onboarding
-                    | ClientShellOverlay::ProductAnnouncement(_)
-                    | ClientShellOverlay::ReleaseNotes(_)
-            )
-        ) {
+        if self
+            .active_overlay()
+            .is_some_and(Self::overlay_is_snapshot_gated)
+        {
             if key.kind == KeyEventKind::Press {
                 self.route_overlay_key(key, outcome);
             }
@@ -630,7 +622,7 @@ impl ClientShellState {
         if self.popup_pending {
             return None;
         }
-        if self.overlay.is_some() {
+        if self.active_overlay().is_some() {
             self.route_overlay_key(key, outcome);
             return None;
         }
@@ -817,6 +809,7 @@ impl ClientShellState {
             if valid {
                 self.mode = ClientShellMode::Terminal;
                 self.navigate_workspace_id = None;
+                self.clear_spaces_drag_state_if_hidden();
                 self.record_binding(
                     KeybindMatch::Action(KeybindAction::SwitchWorkspace(index)),
                     outcome,
@@ -930,6 +923,7 @@ impl ClientShellState {
     fn cancel_navigate(&mut self, outcome: &mut ClientShellInput) {
         self.mode = self.copy_or_terminal_mode();
         self.navigate_workspace_id = None;
+        self.clear_spaces_drag_state_if_hidden();
         outcome.repaint = true;
     }
 
@@ -959,6 +953,7 @@ impl ClientShellState {
                 self.mode = self.copy_or_terminal_mode();
             }
             self.navigate_workspace_id = None;
+            self.clear_spaces_drag_state_if_hidden();
         }
         outcome.repaint = true;
     }
@@ -1067,7 +1062,7 @@ impl ClientShellState {
     fn input_context(&self) -> ClientInputContext {
         ClientInputContext {
             mode: self.mode,
-            overlay: self.overlay.as_ref().map(ClientShellOverlay::kind),
+            overlay: self.active_overlay().map(ClientShellOverlay::kind),
             popup_terminal_id: self.popup_input_target().and_then(|target| match target {
                 ClientInputTarget::Popup(terminal_id) => Some(terminal_id),
                 ClientInputTarget::Pane(_) => None,
@@ -1089,17 +1084,13 @@ impl ClientShellState {
     pub(crate) fn clipboard_image_target(
         &self,
     ) -> Option<crate::protocol::ClientClipboardImageTarget> {
-        if matches!(
-            self.overlay,
-            Some(
-                ClientShellOverlay::Onboarding
-                    | ClientShellOverlay::ProductAnnouncement(_)
-                    | ClientShellOverlay::ReleaseNotes(_)
-            )
-        ) || self
-            .copy_mode
-            .as_ref()
-            .is_some_and(|copy_mode| copy_mode.search_prompt.is_some())
+        if self
+            .active_overlay()
+            .is_some_and(Self::overlay_is_snapshot_gated)
+            || self
+                .copy_mode
+                .as_ref()
+                .is_some_and(|copy_mode| copy_mode.search_prompt.is_some())
         {
             return None;
         }
@@ -1111,7 +1102,10 @@ impl ClientShellState {
                 terminal_id,
             ));
         }
-        if self.popup_pending || self.overlay.is_some() || self.mode != ClientShellMode::Terminal {
+        if self.popup_pending
+            || self.active_overlay().is_some()
+            || self.mode != ClientShellMode::Terminal
+        {
             return None;
         }
         self.focused_pane_id()

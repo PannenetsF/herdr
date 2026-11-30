@@ -108,7 +108,12 @@ impl ClientShellState {
             let Some(snapshot) = endpoint.snapshot.as_deref() else {
                 continue;
             };
-            let entries = if self.sidebar_collapsed && !mobile && surface_available {
+            let entries = if self.sidebar_collapsed
+                && !mobile
+                && (surface_available
+                    || self.config.sidebar_collapsed_mode
+                        == crate::config::SidebarCollapsedModeConfig::Compact)
+            {
                 snapshot
                     .workspaces
                     .iter()
@@ -166,6 +171,7 @@ impl ClientShellState {
     pub(super) fn accept_navigate_workspace(&mut self, outcome: &mut ClientShellInput) {
         let Some(target) = self.navigate_workspace_id.clone() else {
             self.mode = self.copy_or_terminal_mode();
+            self.clear_spaces_drag_state_if_hidden();
             outcome.repaint = true;
             return;
         };
@@ -197,6 +203,7 @@ impl ClientShellState {
             }
             self.mode = ClientShellMode::Terminal;
             self.navigate_workspace_id = None;
+            self.clear_spaces_drag_state_if_hidden();
         }
         outcome.repaint = true;
     }

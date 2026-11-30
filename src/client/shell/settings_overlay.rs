@@ -33,12 +33,7 @@ fn draw_choice(
     );
 }
 
-pub(super) fn render_settings_overlay(
-    buffer: &mut Buffer,
-    settings: &ClientSettingsOverlay,
-    integration_updates_available: bool,
-    palette: &Palette,
-) -> Option<OverlayRender> {
+pub(super) fn settings_popup_rect(area: Rect, settings: &ClientSettingsOverlay) -> Option<Rect> {
     let integration_height = 14u16
         .saturating_add(settings.integrations.len().max(1) as u16)
         .saturating_add(settings.integration_messages.len().min(6) as u16);
@@ -47,11 +42,18 @@ pub(super) fn render_settings_overlay(
     } else {
         22
     };
-    let popup = popup(buffer.area, 76, height)?;
-    let inner = panel(buffer, popup, palette.accent, palette.panel_bg)?;
-    if inner.width < 20 || inner.height < 8 {
-        return None;
-    }
+    let popup = popup(area, 76, height)?;
+    (popup.width >= 22 && popup.height >= 10).then_some(popup)
+}
+
+pub(super) fn render_settings_overlay(
+    buffer: &mut Buffer,
+    settings: &ClientSettingsOverlay,
+    integration_updates_available: bool,
+    palette: &Palette,
+) -> Option<OverlayRender> {
+    let popup = settings_popup_rect(buffer.area, settings)?;
+    let inner = dimmed_panel(buffer, popup, palette.accent, palette.panel_bg)?;
 
     put_text(
         buffer,
@@ -320,26 +322,31 @@ fn render_integrations(
         "enable session restore and, where supported, direct status updates",
         Style::default().fg(palette.overlay1).bg(palette.panel_bg),
     );
+    let status_y = area.y.saturating_add(3);
     if settings.loading_integrations {
-        put_text(
-            buffer,
-            area.x,
-            area.y + 3,
-            area.width,
-            " loading integrations…",
-            Style::default().fg(palette.overlay1).bg(palette.panel_bg),
-        );
+        if status_y < area.bottom() {
+            put_text(
+                buffer,
+                area.x,
+                status_y,
+                area.width,
+                " loading integrations…",
+                Style::default().fg(palette.overlay1).bg(palette.panel_bg),
+            );
+        }
         return;
     }
     if settings.integrations.is_empty() {
-        put_text(
-            buffer,
-            area.x,
-            area.y + 3,
-            area.width,
-            " no integration targets available",
-            Style::default().fg(palette.overlay1).bg(palette.panel_bg),
-        );
+        if status_y < area.bottom() {
+            put_text(
+                buffer,
+                area.x,
+                status_y,
+                area.width,
+                " no integration targets available",
+                Style::default().fg(palette.overlay1).bg(palette.panel_bg),
+            );
+        }
         return;
     }
     for (index, integration) in settings.integrations.iter().enumerate() {

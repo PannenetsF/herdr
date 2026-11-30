@@ -375,6 +375,7 @@ pub(super) fn render_mobile_switcher(
     if area.is_empty() {
         return;
     }
+    hits.mobile_switcher_active = true;
     let palette = &config.palette;
     Clear.render(area, buffer);
     buffer.set_style(area, Style::default().bg(palette.panel_bg));
@@ -924,7 +925,7 @@ fn mobile_items(
     }
 
     items.push(MobileItem::section("menu", palette));
-    for (index, (label, _)) in super::global_menu::global_menu_items(snapshot)
+    for (index, (label, _)) in super::global_menu::global_menu_items(Some(snapshot))
         .into_iter()
         .enumerate()
     {
@@ -949,7 +950,12 @@ impl ClientShellState {
         let mobile = self
             .last_composed_size
             .is_some_and(|(cols, rows)| !self.layout(cols, rows).mobile_header.is_empty());
-        if !mobile || self.overlay.is_some() {
+        if !mobile
+            || self.active_overlay().is_some()
+            // compose_unavailable renders the desktop fallback sidebar instead of the
+            // switcher, so Navigate-mode events must fall through to desktop hit-testing.
+            || (self.mode == ClientShellMode::Navigate && !self.hits.mobile_switcher_active)
+        {
             return false;
         }
         use crossterm::event::{MouseButton, MouseEventKind};
@@ -1070,7 +1076,7 @@ impl ClientShellState {
             }
             Some(ClientMobileTarget::Menu(index)) => {
                 let actionable = self.snapshot.as_deref().is_some_and(|snapshot| {
-                    super::global_menu::global_menu_items(snapshot)
+                    super::global_menu::global_menu_items(Some(snapshot))
                         .get(index)
                         .is_some_and(|(_, action)| {
                             *action != super::global_menu::ClientGlobalMenuAction::WhatsNew

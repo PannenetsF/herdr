@@ -900,6 +900,12 @@
           ]
         },
         {
+          "key": "ui.sidebar_show_spaces",
+          "type": "boolean",
+          "default": "true",
+          "description": "Show the spaces section at the top of the desktop sidebar. Set false to dedicate the sidebar to the agents panel."
+        },
+        {
           "key": "ui.mobile_width_threshold",
           "type": "integer",
           "default": "64",

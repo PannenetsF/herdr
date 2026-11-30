@@ -33,33 +33,54 @@ pub(crate) struct OverlayRender {
     pub(crate) cursor: Option<crate::protocol::CursorState>,
 }
 
+pub(crate) fn overlay_fits_area(
+    overlay: &ClientShellOverlay,
+    area: Rect,
+    keybinds: &LiveKeybindConfig,
+) -> bool {
+    match overlay {
+        ClientShellOverlay::Onboarding => onboarding_popup_rect(area, keybinds).is_some(),
+        ClientShellOverlay::ProductAnnouncement(_) => {
+            product_announcement_popup_rect(area).is_some()
+        }
+        ClientShellOverlay::ReleaseNotes(_) => release_notes_popup_rect(area).is_some(),
+        ClientShellOverlay::Rename(_) => rename_popup_rect(area).is_some(),
+        ClientShellOverlay::ConfirmClose(_) => confirm_close_popup_rect(area).is_some(),
+        ClientShellOverlay::Help(_) => help_popup_rect(area).is_some(),
+        ClientShellOverlay::Navigator(_) => navigator_popup_rect(area).is_some(),
+        ClientShellOverlay::Settings(v) => settings_overlay::settings_popup_rect(area, v).is_some(),
+        ClientShellOverlay::WorktreeCreate(_) => {
+            worktree_overlays::worktree_create_popup_rect(area).is_some()
+        }
+        ClientShellOverlay::WorktreeOpen(v) => {
+            worktree_overlays::worktree_open_popup_rect(area, v).is_some()
+        }
+        ClientShellOverlay::WorktreeRemove(_) => {
+            worktree_overlays::worktree_remove_popup_rect(area).is_some()
+        }
+        ClientShellOverlay::ContextMenu(_) | ClientShellOverlay::GlobalMenu(_) => {
+            area.width >= 3 && area.height >= 3
+        }
+    }
+}
+
 pub(crate) fn render_client_overlay(
     b: &mut Buffer,
     o: &ClientShellOverlay,
-    s: &ClientShellSnapshot,
+    s: Option<&ClientShellSnapshot>,
     endpoints: &[ClientShellEndpoint],
     active_endpoint_id: &ClientEndpointId,
     k: &LiveKeybindConfig,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    if !matches!(
-        o,
-        ClientShellOverlay::Navigator(_)
-            | ClientShellOverlay::ContextMenu(_)
-            | ClientShellOverlay::GlobalMenu(_)
-    ) {
-        for y in b.area.y..b.area.bottom() {
-            for x in b.area.x..b.area.right() {
-                let c = &mut b[(x, y)];
-                c.set_style(c.style().add_modifier(Modifier::DIM));
-            }
-        }
+    if ClientShellState::overlay_is_snapshot_gated(o) && s.is_none() {
+        return None;
     }
     match o {
         ClientShellOverlay::Onboarding => render_onboarding_overlay(b, k, p),
         ClientShellOverlay::ProductAnnouncement(v) => render_product_announcement_overlay(b, v, p),
         ClientShellOverlay::ReleaseNotes(v) => {
-            render_release_notes_overlay(b, v, &s.update_install_command, p)
+            render_release_notes_overlay(b, v, &s?.update_install_command, p)
         }
         ClientShellOverlay::Rename(v) => render_rename_overlay(b, v, p),
         ClientShellOverlay::ConfirmClose(v) => render_confirm_close_overlay(b, v, p),
@@ -67,9 +88,12 @@ pub(crate) fn render_client_overlay(
         ClientShellOverlay::Navigator(v) => {
             render_navigator_overlay(b, v, endpoints, active_endpoint_id, p)
         }
-        ClientShellOverlay::Settings(v) => {
-            settings_overlay::render_settings_overlay(b, v, s.integration_updates_available, p)
-        }
+        ClientShellOverlay::Settings(v) => settings_overlay::render_settings_overlay(
+            b,
+            v,
+            s.is_some_and(|snapshot| snapshot.integration_updates_available),
+            p,
+        ),
         ClientShellOverlay::WorktreeCreate(v) => {
             worktree_overlays::render_worktree_create_overlay(b, v, p)
         }
@@ -87,7 +111,7 @@ pub(crate) fn render_global_menu(
     buffer: &mut Buffer,
     launcher: Rect,
     menu: &ClientGlobalMenuOverlay,
-    snapshot: &ClientShellSnapshot,
+    snapshot: Option<&ClientShellSnapshot>,
     palette: &Palette,
 ) -> Option<OverlayRender> {
     let items = super::super::global_menu::global_menu_items(snapshot);
@@ -112,6 +136,9 @@ pub(crate) fn render_global_menu(
         .saturating_sub(width)
         .min(screen.right().saturating_sub(width));
     let y = launcher.y.saturating_sub(height).max(screen.y);
+    if width < 3 || height < 3 {
+        return None;
+    }
     let rect = Rect::new(x, y, width, height);
     let inner = panel(buffer, rect, palette.accent, palette.panel_bg)?;
     let mut rows = Vec::new();
@@ -189,6 +216,9 @@ pub(crate) fn render_context_menu(
             .y
             .saturating_add(screen.height.saturating_sub(height)),
     );
+    if width < 3 || height < 3 {
+        return None;
+    }
     let rect = Rect::new(x, y, width, height);
     let inner = panel(buffer, rect, palette.accent, palette.panel_bg)?;
     let mut rows = Vec::new();
@@ -216,6 +246,24 @@ pub(crate) fn render_context_menu(
         menu_rows: rows,
         ..OverlayRender::default()
     })
+}
+
+fn dimmed_panel(
+    b: &mut Buffer,
+    a: Rect,
+    c: ratatui::style::Color,
+    bg: ratatui::style::Color,
+) -> Option<Rect> {
+    if a.width < 2 || a.height < 2 {
+        return None;
+    }
+    for y in b.area.y..b.area.bottom() {
+        for x in b.area.x..b.area.right() {
+            let cell = &mut b[(x, y)];
+            cell.set_style(cell.style().add_modifier(Modifier::DIM));
+        }
+    }
+    panel(b, a, c, bg)
 }
 
 fn panel(
@@ -288,35 +336,87 @@ fn row(i: Rect, ws: &[u16], gap: u16, off: u16) -> Vec<Rect> {
     let mut x = i.x + i.width.saturating_sub(total) / 2;
     ws.iter()
         .map(|w| {
-            let r = Rect::new(
-                x,
-                i.y + off.min(i.height.saturating_sub(1)),
-                (*w).min(i.width.saturating_sub(x - i.x)),
-                1,
-            );
-            x += *w + gap;
+            let available = i.right().saturating_sub(x);
+            let width = (*w).min(available);
+            let r = if width == 0 {
+                Rect::default()
+            } else {
+                Rect::new(x, i.y + off.min(i.height.saturating_sub(1)), width, 1)
+            };
+            x = x.saturating_add(w.saturating_add(gap)).min(i.right());
             r
         })
         .collect()
 }
+fn release_notes_popup_rect(area: Rect) -> Option<Rect> {
+    let outer = popup(
+        area,
+        crate::ui::RELEASE_NOTES_MODAL_SIZE.0,
+        crate::ui::RELEASE_NOTES_MODAL_SIZE.1,
+    )?;
+    (outer.height >= 10 && outer.width >= 22).then_some(outer)
+}
+
+fn product_announcement_popup_rect(area: Rect) -> Option<Rect> {
+    let outer = popup(
+        area,
+        crate::ui::PRODUCT_ANNOUNCEMENT_MODAL_SIZE.0,
+        crate::ui::PRODUCT_ANNOUNCEMENT_MODAL_SIZE.1,
+    )?;
+    (outer.height >= 10 && outer.width >= 22).then_some(outer)
+}
+
+fn onboarding_popup_rect(area: Rect, k: &LiveKeybindConfig) -> Option<Rect> {
+    let prefix = k.primary_prefix_label();
+    let hint_width = display_width("  ")
+        + display_width(&prefix)
+        + display_width(crate::ui::ONBOARDING_PREFIX_SUFFIX)
+        + display_width(crate::ui::ONBOARDING_HELP_LABEL)
+        + display_width(crate::ui::ONBOARDING_HELP_SUFFIX);
+    let outer = popup_with_width_cap(area, (hint_width + 5).max(64), 16, 3)?;
+    (outer.height >= 13 && outer.width >= 22).then_some(outer)
+}
+
+fn rename_popup_rect(area: Rect) -> Option<Rect> {
+    let q = popup(area, 56, 7)?;
+    (q.height >= 6).then_some(q)
+}
+
+fn confirm_close_popup_rect(area: Rect) -> Option<Rect> {
+    let q = popup(area, 64, 6)?;
+    (q.height >= 5).then_some(q)
+}
+
+fn help_popup_rect(area: Rect) -> Option<Rect> {
+    let q = popup(area, 76, 22)?;
+    (q.width >= 22 && q.height >= 8).then_some(q)
+}
+
+fn navigator_popup_rect(a: Rect) -> Option<Rect> {
+    let width = a.width.saturating_sub(4).min(116);
+    let height = a.height.saturating_sub(2).min(42);
+    if width < 4 || height < 9 {
+        return None;
+    }
+    Some(
+        Rect::new(
+            a.x + (a.width - width) / 2,
+            a.y + (a.height - height) / 2,
+            width,
+            height,
+        )
+        .intersection(a),
+    )
+}
+
 fn render_release_notes_overlay(
     b: &mut Buffer,
     notes: &crate::app::state::ReleaseNotesState,
     install_command: &str,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    let outer = popup(
-        b.area,
-        crate::ui::RELEASE_NOTES_MODAL_SIZE.0,
-        crate::ui::RELEASE_NOTES_MODAL_SIZE.1,
-    )?;
-    let inner = panel(b, outer, p.accent, p.panel_bg)?;
-    if inner.height < 8 || inner.width < 20 {
-        return Some(OverlayRender {
-            area: outer,
-            ..OverlayRender::default()
-        });
-    }
+    let outer = release_notes_popup_rect(b.area)?;
+    let inner = dimmed_panel(b, outer, p.accent, p.panel_bg)?;
 
     let stack = crate::ui::modal_stack_areas(inner, 2, 1, 0, 1);
     let title_area = Rect::new(
@@ -420,18 +520,8 @@ fn render_product_announcement_overlay(
     announcement: &crate::app::state::ProductAnnouncementState,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    let outer = popup(
-        b.area,
-        crate::ui::PRODUCT_ANNOUNCEMENT_MODAL_SIZE.0,
-        crate::ui::PRODUCT_ANNOUNCEMENT_MODAL_SIZE.1,
-    )?;
-    let inner = panel(b, outer, p.accent, p.panel_bg)?;
-    if inner.height < 8 || inner.width < 20 {
-        return Some(OverlayRender {
-            area: outer,
-            ..OverlayRender::default()
-        });
-    }
+    let outer = product_announcement_popup_rect(b.area)?;
+    let inner = dimmed_panel(b, outer, p.accent, p.panel_bg)?;
 
     let stack = crate::ui::modal_stack_areas(inner, 2, 1, 0, 1);
     let title_area = Rect::new(
@@ -537,19 +627,8 @@ fn render_onboarding_overlay(
     p: &Palette,
 ) -> Option<OverlayRender> {
     let prefix = k.primary_prefix_label();
-    let hint_width = display_width("  ")
-        + display_width(&prefix)
-        + display_width(crate::ui::ONBOARDING_PREFIX_SUFFIX)
-        + display_width(crate::ui::ONBOARDING_HELP_LABEL)
-        + display_width(crate::ui::ONBOARDING_HELP_SUFFIX);
-    let outer = popup_with_width_cap(b.area, (hint_width + 5).max(64), 16, 3)?;
-    let inner = panel(b, outer, p.accent, p.panel_bg)?;
-    if inner.height < 11 {
-        return Some(OverlayRender {
-            area: outer,
-            ..OverlayRender::default()
-        });
-    }
+    let outer = onboarding_popup_rect(b.area, k)?;
+    let inner = dimmed_panel(b, outer, p.accent, p.panel_bg)?;
     let stack = crate::ui::modal_stack_areas(inner, 2, 0, 1, 1);
     let base = Style::default()
         .bg(p.panel_bg)
@@ -640,8 +719,8 @@ fn render_rename_overlay(
     v: &ClientRenameOverlay,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    let q = popup(b.area, 56, 7)?;
-    let i = panel(b, q, p.accent, p.panel_bg)?;
+    let q = rename_popup_rect(b.area)?;
+    let i = dimmed_panel(b, q, p.accent, p.panel_bg)?;
     put_text(
         b,
         i.x,
@@ -702,19 +781,7 @@ fn render_navigator_overlay(
     active_endpoint_id: &ClientEndpointId,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    let a = b.area;
-    let width = a.width.saturating_sub(4).min(116);
-    let height = a.height.saturating_sub(2).min(42);
-    if width < 4 || height < 9 {
-        return None;
-    }
-    let q = Rect::new(
-        a.x + (a.width - width) / 2,
-        a.y + (a.height - height) / 2,
-        width,
-        height,
-    )
-    .intersection(a);
+    let q = navigator_popup_rect(b.area)?;
     let i = panel(b, q, p.accent, p.panel_bg)?;
     put_text(
         b,
@@ -918,12 +985,14 @@ fn render_navigator_overlay(
             } else {
                 Style::default().fg(status_color(status, p)).bg(p.panel_bg)
             };
+            let status_x = rect.x.saturating_add(display_width(&prefix));
+            let status_dot = status_dot(status);
             put_text(
                 b,
-                rect.x.saturating_add(display_width(&prefix)),
+                status_x,
                 rect.y,
-                display_width(status_dot(status)),
-                status_dot(status),
+                display_width(status_dot).min(rect.right().saturating_sub(status_x)),
+                status_dot,
                 status_style,
             );
             let meta_style = if r.stale || ix == selected {
@@ -1116,11 +1185,8 @@ fn render_help_overlay(
 ) -> Option<OverlayRender> {
     use ratatui::widgets::{Paragraph, Widget, Wrap};
 
-    let q = popup(b.area, 76, 22)?;
-    let i = panel(b, q, p.accent, p.panel_bg)?;
-    if i.width < 20 || i.height < 6 {
-        return None;
-    }
+    let q = help_popup_rect(b.area)?;
+    let i = dimmed_panel(b, q, p.accent, p.panel_bg)?;
     put_text(
         b,
         i.x,
@@ -1252,8 +1318,8 @@ fn render_confirm_close_overlay(
     c: &ClientConfirmCloseOverlay,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    let q = popup(b.area, 64, 6)?;
-    let i = panel(b, q, p.red, p.panel_bg)?;
+    let q = confirm_close_popup_rect(b.area)?;
+    let i = dimmed_panel(b, q, p.red, p.panel_bg)?;
     put_text(
         b,
         i.x,
