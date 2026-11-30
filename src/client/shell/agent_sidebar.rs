@@ -56,6 +56,8 @@ pub(super) fn render_agent_panel(
     config: &ClientShellConfig,
     agent_scroll: &mut usize,
     hits: &mut ShellHitMap,
+    show_top_divider: bool,
+    header_reserve_right: u16,
 ) {
     if !render_agent_panel_header(
         buffer,
@@ -63,6 +65,8 @@ pub(super) fn render_agent_panel(
         snapshot.agent_view_label.as_deref(),
         config,
         hits,
+        show_top_divider,
+        header_reserve_right,
     ) {
         return;
     }
@@ -79,6 +83,7 @@ pub(super) fn render_agent_panel(
         config,
         agent_scroll,
         hits,
+        show_top_divider,
         |row| row.rows.len(),
         |buffer, rect, row, hits| {
             hits.agents.push((rect, row.pane_id.clone()));
@@ -93,43 +98,54 @@ pub(super) fn render_agent_panel_header(
     agent_view_label: Option<&str>,
     config: &ClientShellConfig,
     hits: &mut ShellHitMap,
+    show_top_divider: bool,
+    reserve_right: u16,
 ) -> bool {
-    if area.height == 0 {
+    if area.is_empty() {
+        hits.agent_sort_toggle = Rect::default();
         return false;
     }
-    put_text(
-        buffer,
-        area.x,
-        area.y,
-        area.width,
-        &"─".repeat(area.width as usize),
-        Style::default().fg(config.palette.surface_dim),
+    if show_top_divider {
+        put_text(
+            buffer,
+            area.x,
+            area.y,
+            area.width,
+            &"─".repeat(area.width as usize),
+            Style::default().fg(config.palette.surface_dim),
+        );
+        if area.height < 2 {
+            hits.agent_sort_toggle = Rect::default();
+            return false;
+        }
+    }
+    let header_y = area.y.saturating_add(u16::from(show_top_divider));
+    let header_width = area.width.saturating_sub(reserve_right);
+    let header_right = area.x.saturating_add(header_width);
+    let sort_label = agent_view_label.unwrap_or(match config.agent_panel_sort {
+        crate::config::AgentPanelSortConfig::Spaces => "grouped",
+        crate::config::AgentPanelSortConfig::Priority => "priority",
+    });
+    let sort_width = display_width(sort_label).min(header_width as usize) as u16;
+    let sort_rect = Rect::new(
+        header_right.saturating_sub(sort_width),
+        header_y,
+        sort_width,
+        1,
     );
-    if area.height < 2 {
-        return false;
-    }
+    let title_width = header_width.saturating_sub(sort_width.saturating_add(1));
     put_text(
         buffer,
         area.x,
-        area.y + 1,
-        area.width,
+        header_y,
+        title_width,
         " agents",
         Style::default()
             .fg(config.palette.overlay0)
             .add_modifier(Modifier::BOLD),
     );
-    let sort_label = agent_view_label.unwrap_or(match config.agent_panel_sort {
-        crate::config::AgentPanelSortConfig::Spaces => "grouped",
-        crate::config::AgentPanelSortConfig::Priority => "priority",
-    });
-    let sort_width = display_width(sort_label).min(area.width as usize) as u16;
-    let sort_rect = Rect::new(
-        area.right().saturating_sub(sort_width),
-        area.y + 1,
-        sort_width,
-        1,
-    );
-    hits.agent_sort_toggle = if config.mouse_capture && agent_view_label.is_none() {
+    hits.agent_sort_toggle = if config.mouse_capture && agent_view_label.is_none() && sort_width > 0
+    {
         sort_rect
     } else {
         Rect::default()
@@ -159,15 +175,21 @@ pub(super) fn render_agent_list<T>(
     config: &ClientShellConfig,
     agent_scroll: &mut usize,
     hits: &mut ShellHitMap,
+    show_top_divider: bool,
     row_lines: impl Fn(&T) -> usize,
     mut render_row: impl FnMut(&mut Buffer, Rect, &T, &mut ShellHitMap),
 ) {
-    let body = Rect::new(
-        area.x,
-        area.y.saturating_add(3),
-        area.width,
-        area.height.saturating_sub(3),
-    );
+    let body_offset = u16::from(show_top_divider) + 2;
+    let body = if area.height <= body_offset {
+        Rect::default()
+    } else {
+        Rect::new(
+            area.x,
+            area.y.saturating_add(body_offset),
+            area.width,
+            area.height - body_offset,
+        )
+    };
     hits.agent_body = body;
     if body.is_empty() || rows.is_empty() {
         *agent_scroll = 0;

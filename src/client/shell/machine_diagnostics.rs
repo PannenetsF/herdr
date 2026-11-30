@@ -132,7 +132,7 @@ impl ClientShellState {
         let RawInputEvent::Mouse(mouse) = event else {
             return false;
         };
-        if self.overlay.is_some()
+        if self.active_overlay().is_some()
             || self.popup_pending
             || self.hits.popup.is_some()
             || contains(self.hits.notification_toast, (mouse.column, mouse.row))

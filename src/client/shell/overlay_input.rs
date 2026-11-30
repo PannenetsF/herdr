@@ -104,7 +104,7 @@ impl ClientShellState {
     pub(super) fn current_release_notes_input_geometry(
         &self,
     ) -> Option<(Rect, Option<Rect>, crate::pane::ScrollMetrics)> {
-        let notes = match self.overlay.as_ref()? {
+        let notes = match self.active_overlay()? {
             ClientShellOverlay::ReleaseNotes(notes) => notes,
             _ => return None,
         };
@@ -451,6 +451,9 @@ impl ClientShellState {
     }
 
     pub(super) fn insert_overlay_text(&mut self, text: &str) -> bool {
+        if self.active_overlay().is_none() {
+            return false;
+        }
         if self.insert_worktree_overlay_text(text) {
             return true;
         }
