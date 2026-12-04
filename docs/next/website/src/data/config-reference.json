@@ -1157,6 +1157,16 @@
             "bottom-center",
             "bottom-right"
           ]
+        },
+        {
+          "key": "ui.notifications.agent_policy",
+          "type": "enum",
+          "default": "\"all\"",
+          "description": "Which agent state changes raise sounds and popups. all notifies on every eligible transition. visible_attention only notifies when a pane presented in the active agent view (the sidebar radar) needs input; finished/done and working/idle transitions stay silent and panes filtered out of the view, such as hidden worker threads, never notify. Manual notification.show calls and update-available notices are unaffected.",
+          "values": [
+            "all",
+            "visible_attention"
+          ]
         }
       ]
     },

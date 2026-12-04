@@ -52,6 +52,11 @@ impl HeadlessServer {
         else {
             return false;
         };
+        // Agent notification policy (radar visibility + needs-attention gate).
+        // Custom notification.show and update notices bypass this path.
+        if !self.app.state.agent_notification_allowed(pane_id, kind) {
+            return false;
+        }
         let Some(workspace) = self.app.state.workspaces.get(ws_idx) else {
             return false;
         };
@@ -122,6 +127,25 @@ impl HeadlessServer {
             .pane_is_in_active_tab(update.ws_idx, update.pane_id);
         let suppress_active_tab_notifications =
             self.active_tab_suppresses_notifications(is_active_tab);
+
+        // Derive the canonical event kind independently of active-tab
+        // suppression so the policy sees the real transition (attention vs
+        // finished). When the transition produces no notification anyway, the
+        // sound and toast helpers below also return nothing.
+        let policy_allows = crate::app::actions::notification_toast_for_state_change(
+            false,
+            update.previous_state,
+            update.state,
+        )
+        .map(|kind| {
+            self.app
+                .state
+                .agent_notification_allowed(update.pane_id, kind)
+        })
+        .unwrap_or(true);
+        if !policy_allows {
+            return;
+        }
 
         if !update.suppress_completion && self.app.state.sound.allows(update.known_agent) {
             if let Some(sound) = crate::app::actions::notification_sound_for_state_change(
@@ -378,9 +402,16 @@ impl HeadlessServer {
 
                 let next_state = self.pane_effective_state(pane_id_val);
 
+                let agent_policy_allows = crate::app::actions::notification_toast_for_state_change(
+                    false, prev_state, next_state,
+                )
+                .map(|kind| self.app.state.agent_notification_allowed(pane_id_val, kind))
+                .unwrap_or(true);
+
                 if !suppress_completion
                     && self.app.state.toast_config.delay_seconds == 0
                     && self.app.state.sound.allows(agent_val)
+                    && agent_policy_allows
                 {
                     if let Some(sound) = crate::app::actions::notification_sound_for_state_change(
                         suppress_active_tab_notifications,
@@ -398,6 +429,7 @@ impl HeadlessServer {
                 let toast_msg = if !suppress_completion
                     && self.app.state.toast_config.delay_seconds == 0
                     && should_forward_toast_to_clients(self.app.state.toast_config.delivery)
+                    && agent_policy_allows
                 {
                     if self.app.state.toast.is_some() && self.app.state.toast != toast_before {
                         self.app
@@ -472,9 +504,16 @@ impl HeadlessServer {
 
                 let next_state = self.pane_effective_state(pane_id_val);
 
+                let agent_policy_allows = crate::app::actions::notification_toast_for_state_change(
+                    false, prev_state, next_state,
+                )
+                .map(|kind| self.app.state.agent_notification_allowed(pane_id_val, kind))
+                .unwrap_or(true);
+
                 if !suppress_completion
                     && self.app.state.toast_config.delay_seconds == 0
                     && self.app.state.sound.allows(agent_val)
+                    && agent_policy_allows
                 {
                     if let Some(sound) = crate::app::actions::notification_sound_for_state_change(
                         suppress_active_tab_notifications,
@@ -492,6 +531,7 @@ impl HeadlessServer {
                 let toast_msg = if !suppress_completion
                     && self.app.state.toast_config.delay_seconds == 0
                     && should_forward_toast_to_clients(self.app.state.toast_config.delivery)
+                    && agent_policy_allows
                 {
                     if self.app.state.toast.is_some() && self.app.state.toast != toast_before {
                         self.app

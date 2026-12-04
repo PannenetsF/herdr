@@ -3181,6 +3181,16 @@ impl HeadlessServer {
             let suppress_active_tab_notifications =
                 self.active_tab_suppresses_notifications(is_active_tab);
 
+            // Canonical event kind (independent of active-tab suppression) drives
+            // the agent notification policy for both the popup and the sound.
+            let agent_policy_allows = crate::app::actions::notification_toast_for_state_change(
+                false,
+                *prev_state,
+                new_state,
+            )
+            .map(|kind| self.app.state.agent_notification_allowed(*pane_id, kind))
+            .unwrap_or(true);
+
             let agent = terminal_after.effective_known_agent();
             let agent_label = terminal_after.effective_agent_label().map(str::to_string);
 
@@ -3205,6 +3215,7 @@ impl HeadlessServer {
             if !forwarded_toast_from_state
                 && self.app.state.toast_config.delay_seconds == 0
                 && should_forward_toast_to_clients(self.app.state.toast_config.delivery)
+                && agent_policy_allows
             {
                 if let Some(kind) = crate::app::actions::notification_toast_for_state_change(
                     suppress_active_tab_notifications,
@@ -3245,7 +3256,9 @@ impl HeadlessServer {
 
             // Forward sound notification when server-side sound policy allows it.
             // Clients still decide locally whether they can execute the side effect.
-            if self.app.state.toast_config.delay_seconds == 0 && self.app.state.sound.allows(agent)
+            if self.app.state.toast_config.delay_seconds == 0
+                && self.app.state.sound.allows(agent)
+                && agent_policy_allows
             {
                 if let Some(sound) = crate::app::actions::notification_sound_for_state_change(
                     suppress_active_tab_notifications,

@@ -498,6 +498,17 @@ On macOS, `system` tries `terminal-notifier` first and falls back to `/usr/bin/o
 
 On Windows, `system` notifications remain in Notification Center. Clicking one selects its originating pane in the running Herdr client and brings its terminal window forward when Windows exposes that window. A click cannot reopen a closed client or select a pane from a restarted server. Windows Terminal can bring the owning window forward, but cannot reliably select a different outer terminal tab.
 
+### Limit notifications to the agent view
+
+By default Herdr notifies on every eligible agent transition, including finished/done events and background worker threads. If the sidebar feels noisy, limit notifications to the tasks actually shown in the agent view (the sidebar radar) that need input:
+
+```toml
+[ui.notifications]
+agent_policy = "visible_attention"
+```
+
+With `visible_attention`, only needs-attention events — an agent blocked and waiting on you — for a pane currently presented in the active agent view raise a sound or popup. Finished/done and working/idle transitions stay silent, and panes filtered out of the view, such as worker threads hidden by an `agent.view.set` filter policy, never notify. The default `all` keeps the historical behavior of notifying on every transition. The manual `notification.show` API and update-available notices are never affected by this policy.
+
 ## Sound
 
 Sound notifications play through the local Herdr client. Custom sounds must be mp3 files; Herdr resolves relative paths from the config file's directory.

@@ -19,6 +19,7 @@ mod creation;
 mod custom_commands;
 mod git_refresh;
 mod ids;
+mod notification_policy;
 mod popup;
 mod runtime;
 mod session;
@@ -566,6 +567,7 @@ impl App {
             pane_scrollback_limit_bytes: config.advanced.scrollback_limit_bytes,
             sound: config.ui.sound.clone(),
             toast_config: config.ui.toast.clone(),
+            notification_config: config.ui.notifications,
             keybinds: config.keybinds(),
             palette: theme_palette,
             theme_name,
@@ -937,6 +939,7 @@ impl App {
                 self.state.sidebar_spaces = config.ui.sidebar.spaces.clone();
                 self.state.sound = config.ui.sound.clone();
                 self.state.toast_config = config.ui.toast.clone();
+                self.state.notification_config = config.ui.notifications;
             }
         }
 

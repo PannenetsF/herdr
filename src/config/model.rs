@@ -216,6 +216,30 @@ pub struct ClipboardToastConfig {
     pub position: ToastClipboardPosition,
 }
 
+/// Selects which agent state changes raise notifications (sounds and popups).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentNotificationPolicy {
+    /// Notify on every eligible agent transition. This is the historical
+    /// behavior and the default.
+    #[default]
+    All,
+    /// Only raise needs-attention notifications for panes currently presented
+    /// in the active agent view. Finished/done and working/idle transitions
+    /// stay silent, and panes filtered out of the agent view (for example
+    /// worker threads hidden by a sidebar filter policy) never notify. Manual
+    /// `notification.show` calls and update-available notices are unaffected.
+    VisibleAttention,
+}
+
+/// `[ui.notifications]` policy for agent-driven notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(default)]
+pub struct NotificationConfig {
+    /// Which agent state changes produce sounds and popups. Default: all.
+    pub agent_policy: AgentNotificationPolicy,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum NewTerminalCwdConfig {
     #[default]
@@ -1009,6 +1033,8 @@ pub struct UiConfig {
     pub toast: ToastConfig,
     /// Play sounds when agents change state in background workspaces.
     pub sound: SoundConfig,
+    /// Policy selecting which agent-driven events raise sounds and popups.
+    pub notifications: NotificationConfig,
 }
 
 /// Cursor shape (DECSCUSR) used for the forced IME anchor.
@@ -1234,6 +1260,7 @@ impl Default for UiConfig {
             accent: "cyan".into(),
             toast: ToastConfig::default(),
             sound: SoundConfig::default(),
+            notifications: NotificationConfig::default(),
         }
     }
 }
@@ -1337,6 +1364,42 @@ impl Default for AdvancedConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_agent_policy_defaults_to_all_and_parses_override() {
+        let default_config = Config::default();
+        assert_eq!(
+            default_config.ui.notifications.agent_policy,
+            AgentNotificationPolicy::All
+        );
+
+        let configured: Config = toml::from_str(
+            r#"
+[ui.notifications]
+agent_policy = "visible_attention"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            configured.ui.notifications.agent_policy,
+            AgentNotificationPolicy::VisibleAttention
+        );
+
+        // An empty section still falls back to the default policy.
+        let empty_section: Config = toml::from_str("[ui.notifications]\n").unwrap();
+        assert_eq!(
+            empty_section.ui.notifications.agent_policy,
+            AgentNotificationPolicy::All
+        );
+
+        let invalid = toml::from_str::<Config>(
+            r#"
+[ui.notifications]
+agent_policy = "everything"
+"#,
+        );
+        assert!(invalid.is_err());
+    }
 
     #[test]
     fn update_config_defaults_and_parses() {

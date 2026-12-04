@@ -87,6 +87,18 @@ pub(crate) fn presented_workspace_idx(app: &AppState) -> Option<usize> {
     app.active
 }
 
+/// Whether `pane_id` survives the currently applied agent-view filter, i.e.
+/// it would be presented in the agent sidebar. With no override, or an
+/// override that only sorts, every pane is treated as visible.
+pub(crate) fn pane_matches_active_agent_view(
+    app: &AppState,
+    pane_id: crate::layout::PaneId,
+) -> bool {
+    crate::ui::agent_panel_entries_from(app, &crate::terminal::TerminalRuntimeRegistry::new())
+        .iter()
+        .any(|entry| entry.pane_id == pane_id)
+}
+
 fn evaluation_context(app: &AppState) -> EvaluationContext {
     let workspace = presented_workspace_idx(app).and_then(|index| app.workspaces.get(index));
     EvaluationContext {

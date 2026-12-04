@@ -1892,6 +1892,11 @@ impl AppState {
             Some(crate::sound::Sound::Request) => ToastKind::NeedsAttention,
             Some(crate::sound::Sound::Done) | None => ToastKind::Finished,
         });
+        // Apply the notification policy before queueing a delayed delivery so an
+        // ineligible event is never recorded, and before an immediate delivery.
+        if !self.agent_notification_allowed(pane_id, kind) {
+            return None;
+        }
         let workspace_id = self.workspaces[ws_idx].id.clone();
 
         if self.toast_config.delay_seconds == 0 {
@@ -1951,6 +1956,12 @@ impl AppState {
             .effective_agent_label()
             .is_some_and(|current| current != agent_label)
         {
+            return None;
+        }
+        // Re-check the policy against the latest view so a pane filtered out of
+        // the agent view (or a policy reload) while a delivery was pending stays
+        // silent.
+        if !self.agent_notification_allowed(pane_id, kind) {
             return None;
         }
 
@@ -3642,6 +3653,146 @@ mod tests {
         assert!(state.pending_agent_notifications.is_empty());
         assert!(state.drain_due_agent_notifications(deadline).is_empty());
         assert!(state.toast.is_none());
+    }
+
+    fn blocked_event(pane_id: PaneId, agent: Agent) -> AppEvent {
+        AppEvent::StateChanged {
+            pane_id,
+            agent: Some(agent),
+            state: AgentState::Blocked,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: Instant::now(),
+        }
+    }
+
+    fn set_pane_token(state: &mut AppState, ws_idx: usize, token: &str, value: &str) {
+        let pane_id = state.workspaces[ws_idx].tabs[0].root_pane;
+        let terminal_id = state.workspaces[ws_idx].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .metadata_tokens
+            .patch(
+                std::collections::HashMap::from([(token.to_string(), Some(value.to_string()))]),
+                None,
+                Instant::now(),
+            );
+    }
+
+    fn radar_manual_view() -> crate::api::schema::AgentViewSetParams {
+        use crate::api::schema::{
+            AgentViewField, AgentViewFilter, AgentViewSetParams, AgentViewValue,
+        };
+        AgentViewSetParams {
+            source: "test.radar".to_string(),
+            label: None,
+            filter: Some(AgentViewFilter::Eq {
+                field: AgentViewField::Token {
+                    token: "dn_session".to_string(),
+                },
+                value: AgentViewValue::String("manual".to_string()),
+            }),
+            sort: Vec::new(),
+        }
+    }
+
+    fn enable_visible_attention_policy(state: &mut AppState) {
+        state.notification_config.agent_policy =
+            crate::config::AgentNotificationPolicy::VisibleAttention;
+    }
+
+    #[test]
+    fn visible_attention_policy_allows_visible_blocked_notification() {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+        enable_visible_attention_policy(&mut state);
+        let bg_pane_id = *state.workspaces[1].panes.keys().next().unwrap();
+
+        state.handle_app_event(blocked_event(bg_pane_id, Agent::Pi));
+
+        let toast = state.toast.as_ref().unwrap();
+        assert_eq!(toast.kind, ToastKind::NeedsAttention);
+    }
+
+    #[test]
+    fn visible_attention_policy_silences_blocked_pane_hidden_by_radar() {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+        enable_visible_attention_policy(&mut state);
+        let bg_pane_id = *state.workspaces[1].panes.keys().next().unwrap();
+        // Radar shows only manual sessions; the background pane is a worker thread.
+        set_pane_token(&mut state, 1, "dn_session", "thread");
+        state.agent_view_override = Some(radar_manual_view());
+
+        state.handle_app_event(blocked_event(bg_pane_id, Agent::Pi));
+
+        assert!(state.toast.is_none());
+        assert!(state.pending_agent_notifications.is_empty());
+    }
+
+    #[test]
+    fn visible_attention_policy_notifies_manual_pane_under_radar() {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+        enable_visible_attention_policy(&mut state);
+        let bg_pane_id = *state.workspaces[1].panes.keys().next().unwrap();
+        set_pane_token(&mut state, 1, "dn_session", "manual");
+        state.agent_view_override = Some(radar_manual_view());
+
+        state.handle_app_event(blocked_event(bg_pane_id, Agent::Pi));
+
+        assert_eq!(
+            state.toast.as_ref().unwrap().kind,
+            ToastKind::NeedsAttention
+        );
+    }
+
+    #[test]
+    fn visible_attention_does_not_queue_hidden_blocked_notification() {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+        state.toast_config.delay_seconds = 1;
+        enable_visible_attention_policy(&mut state);
+        let bg_pane_id = *state.workspaces[1].panes.keys().next().unwrap();
+        set_pane_token(&mut state, 1, "dn_session", "thread");
+        state.agent_view_override = Some(radar_manual_view());
+
+        state.handle_app_event(blocked_event(bg_pane_id, Agent::Pi));
+
+        assert!(state.pending_agent_notifications.is_empty());
+        assert!(state.toast.is_none());
+    }
+
+    #[test]
+    fn visible_attention_delivers_visible_blocked_after_delay() {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+        state.toast_config.delay_seconds = 1;
+        enable_visible_attention_policy(&mut state);
+        let bg_pane_id = *state.workspaces[1].panes.keys().next().unwrap();
+
+        state.handle_app_event(blocked_event(bg_pane_id, Agent::Pi));
+
+        assert!(state.toast.is_none());
+        assert!(state.pending_agent_notifications.contains_key(&bg_pane_id));
+        let deadline = state.next_pending_agent_notification_deadline().unwrap();
+        let deliveries = state.drain_due_agent_notifications(deadline);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].kind, ToastKind::NeedsAttention);
+        assert_eq!(
+            state.toast.as_ref().unwrap().kind,
+            ToastKind::NeedsAttention
+        );
     }
 
     fn report_custom_agent_with_resume(state: &mut AppState, pane_id: PaneId, argv: &[&str]) {

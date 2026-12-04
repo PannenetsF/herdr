@@ -8375,6 +8375,197 @@ fn stale_api_agent_report_does_not_forward_done_sound() {
     );
 }
 
+fn notif_policy_radar_manual_view() -> api::schema::AgentViewSetParams {
+    api::schema::AgentViewSetParams {
+        source: "test.radar".to_string(),
+        label: None,
+        filter: Some(api::schema::AgentViewFilter::Eq {
+            field: api::schema::AgentViewField::Token {
+                token: "dn_session".to_string(),
+            },
+            value: api::schema::AgentViewValue::String("manual".to_string()),
+        }),
+        sort: Vec::new(),
+    }
+}
+
+fn notif_policy_set_session_token(
+    server: &mut HeadlessServer,
+    terminal_id: &crate::terminal::TerminalId,
+    value: &str,
+) {
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(terminal_id)
+        .unwrap()
+        .metadata_tokens
+        .patch(
+            std::collections::HashMap::from([("dn_session".to_string(), Some(value.to_string()))]),
+            None,
+            Instant::now(),
+        );
+}
+
+fn notif_policy_blocked_event(pane_id: crate::layout::PaneId) -> AppEvent {
+    AppEvent::StateChanged {
+        pane_id,
+        agent: Some(crate::detect::Agent::Pi),
+        state: crate::detect::AgentState::Blocked,
+        visible_blocker: false,
+        visible_working: false,
+        process_exited: false,
+        observed_at: Instant::now(),
+    }
+}
+
+#[test]
+fn visible_attention_forwarding_silences_hidden_worker_then_rings_visible_manual() {
+    let mut server = test_headless_server();
+    let background = crate::workspace::Workspace::test_new("background");
+    let pane_id = background.tabs[0].root_pane;
+    let foreground = crate::workspace::Workspace::test_new("foreground");
+    server.app.state.workspaces = vec![background, foreground];
+    server.app.state.ensure_test_terminals();
+    let terminal_id = server.app.state.workspaces[0]
+        .pane_state(pane_id)
+        .unwrap()
+        .attached_terminal_id
+        .clone();
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .set_detected_state(
+            Some(crate::detect::Agent::Pi),
+            crate::detect::AgentState::Working,
+        );
+    server.app.state.active = Some(1);
+    server.app.state.selected = 1;
+    server.app.state.mode = crate::app::Mode::Terminal;
+
+    // Instant, audible, popup-enabled delivery, then opt into the radar policy.
+    server.app.state.toast_config.delivery = crate::config::ToastDelivery::System;
+    server.app.state.toast_config.delay_seconds = 0;
+    server.app.state.sound.enabled = true;
+    server.app.state.notification_config.agent_policy =
+        crate::config::AgentNotificationPolicy::VisibleAttention;
+    server.app.state.agent_view_override = Some(notif_policy_radar_manual_view());
+    // The background pane is a worker thread, so the manual-only radar hides it.
+    notif_policy_set_session_token(&mut server, &terminal_id, "thread");
+
+    let (client_tx, client_control_rx, _client_rx) = test_client_writer();
+    server.clients.insert(
+        1,
+        ClientConnection::new(
+            (80, 24),
+            crate::kitty_graphics::HostCellSize::default(),
+            1,
+            RenderEncoding::SemanticFrame,
+            Some(client_tx),
+        ),
+    );
+    server.foreground_client_id = Some(1);
+    server.sync_foreground_client_state();
+    while client_control_rx
+        .recv_timeout(Duration::from_millis(20))
+        .is_ok()
+    {}
+
+    // A blocked hidden worker pane must produce no sound, toast, or semantic event.
+    server.handle_internal_event_with_forwarding(notif_policy_blocked_event(pane_id));
+    assert!(
+        client_control_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_err(),
+        "hidden worker pane must not notify under visible_attention"
+    );
+
+    // Promote it to a visible manual session and drive Working -> Blocked again.
+    notif_policy_set_session_token(&mut server, &terminal_id, "manual");
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .set_detected_state(
+            Some(crate::detect::Agent::Pi),
+            crate::detect::AgentState::Working,
+        );
+    server.handle_internal_event_with_forwarding(notif_policy_blocked_event(pane_id));
+    assert!(
+        client_control_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_ok(),
+        "a visible manual pane blocked on input must still notify"
+    );
+}
+
+#[test]
+fn default_agent_policy_still_notifies_hidden_worker_pane() {
+    let mut server = test_headless_server();
+    let background = crate::workspace::Workspace::test_new("background");
+    let pane_id = background.tabs[0].root_pane;
+    let foreground = crate::workspace::Workspace::test_new("foreground");
+    server.app.state.workspaces = vec![background, foreground];
+    server.app.state.ensure_test_terminals();
+    let terminal_id = server.app.state.workspaces[0]
+        .pane_state(pane_id)
+        .unwrap()
+        .attached_terminal_id
+        .clone();
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .set_detected_state(
+            Some(crate::detect::Agent::Pi),
+            crate::detect::AgentState::Working,
+        );
+    server.app.state.active = Some(1);
+    server.app.state.selected = 1;
+    server.app.state.mode = crate::app::Mode::Terminal;
+
+    server.app.state.toast_config.delivery = crate::config::ToastDelivery::System;
+    server.app.state.toast_config.delay_seconds = 0;
+    server.app.state.sound.enabled = true;
+    // Leave the default `all` policy but hide the pane via the radar filter.
+    server.app.state.agent_view_override = Some(notif_policy_radar_manual_view());
+    notif_policy_set_session_token(&mut server, &terminal_id, "thread");
+
+    let (client_tx, client_control_rx, _client_rx) = test_client_writer();
+    server.clients.insert(
+        1,
+        ClientConnection::new(
+            (80, 24),
+            crate::kitty_graphics::HostCellSize::default(),
+            1,
+            RenderEncoding::SemanticFrame,
+            Some(client_tx),
+        ),
+    );
+    server.foreground_client_id = Some(1);
+    server.sync_foreground_client_state();
+    while client_control_rx
+        .recv_timeout(Duration::from_millis(20))
+        .is_ok()
+    {}
+
+    server.handle_internal_event_with_forwarding(notif_policy_blocked_event(pane_id));
+    assert!(
+        client_control_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_ok(),
+        "the default all policy must keep notifying regardless of radar visibility"
+    );
+}
+
 /// Verify that calls to the app's internal-event methods only occur inside
 /// `handle_internal_event_with_forwarding`. This ensures the forwarding
 /// bypass cannot be reintroduced.
